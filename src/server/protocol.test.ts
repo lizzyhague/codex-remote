@@ -458,3 +458,9 @@ test("rejects removed usage and status commands", () => {
     }
   }
 });
+
+
+test("parses a lightweight connection ping", () => {
+  assert.deepEqual(parseBrowserRequest(JSON.stringify({ type: "connection.ping", requestId: "ping" })),
+    { type: "connection.ping", requestId: "ping" });
+});

@@ -1293,3 +1293,55 @@ test("only explicit business errors keep their message at the request boundary",
   );
   assert.deepEqual(publicError("字符串不是错误"), requestFailed);
 });
+
+
+test("ping and stateless lists bypass a pending session resume without draining deferred events", async (context) => {
+  const { workers, services } = setup();
+  let release!: () => void;
+  let started!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  workers.beforeAttachmentSync = async () => { started(); await gate; };
+  const socket = new FakeSocket();
+  const connection = new BrowserConnection("phone", socket, services);
+  context.after(() => connection.disconnect());
+  connection.receiveText(request("session.resume", "slow", { projectId: "projects/demo", sessionId: "session-1" }));
+  await entered;
+  try {
+    assert.equal(connection.receiveText("not json"), false);
+    assert.equal(connection.receiveText(request("connection.ping", "ping")), true);
+    assert.equal(socket.last("response")?.requestId, "ping");
+    for (const type of ["projects.list", "commands.list", "settings.get"]) connection.receiveText(request(type, type));
+    workers.emit({ type: "message.delta", sessionId: "session-1", delta: "held" }, "session", "session-1");
+    await new Promise((resolve) => setImmediate(resolve));
+    for (const type of ["projects.list", "commands.list", "settings.get"]) {
+      assert.ok(socket.messages.some((message) => message.requestId === type));
+    }
+    assert.equal(socket.events("message.delta").length, 0);
+    assert.equal(socket.messages.some((message) => message.requestId === "slow"), false);
+  } finally { release(); await connection.whenIdle(); }
+  assert.equal(socket.events("message.delta").length, 1);
+});
+
+test("both initial history and older history apply the byte budget without truncating turns", async (context) => {
+  const { workers, services } = setup();
+  const opened = openedSession("large-history");
+  opened.turns = Array.from({ length: 3 }, (_, i) => ({ ...completedTurn(`turn-${i}`), items: [
+    { type: "agentMessage" as const, id: `reply-${i}`, text: "x".repeat(300 * 1024), phase: null,
+      memoryCitation: null, delivery: null, questions: null },
+  ] }));
+  workers.opens.set("large-history", managedOpen(opened));
+  const socket = new FakeSocket();
+  const connection = new BrowserConnection("phone", socket, services);
+  context.after(() => connection.disconnect());
+  await openSession(connection, "large-history");
+  assert.equal((data(socket.last("response")).tasks as JsonObject[])[0]!.id, "turn-2");
+  for (const i of [1, 0]) {
+    connection.receiveText(request("history.older", `older-${i}`, { projectId: "projects/demo", sessionId: "large-history" }));
+    await connection.whenIdle();
+    const page = data(socket.last("response"));
+    assert.equal((page.tasks as JsonObject[]).length, 1);
+    assert.equal((page.tasks as JsonObject[])[0]!.id, `turn-${i}`);
+    assert.equal(page.hasOlder, i > 0);
+  }
+});

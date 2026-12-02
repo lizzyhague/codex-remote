@@ -51,6 +51,7 @@ openssl rand -hex 32
 | --- | --- |
 | `CODEX_REMOTE_TOKEN` | 上面 `openssl` 生成的随机值，至少 32 字符 |
 | `CODEX_REMOTE_PORT` | 未占用的回环端口（不设置时默认 3000） |
+| `CODEX_REMOTE_WS_COMPRESSION` | WebSocket 压缩，默认开启；`1`/`true`/`on` 开启，`0`/`false`/`off` 关闭，无效值阻止启动。 |
 | `CODEX_REMOTE_PROJECTS_CONFIG` | `config/projects.json` 的绝对路径 |
 | `CODEX_BIN` | `command -v codex` 返回的绝对路径 |
 

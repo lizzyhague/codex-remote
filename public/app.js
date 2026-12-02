@@ -197,6 +197,12 @@ const state = {
   reconnectTimer: null,
   reconnectAllowed: true,
   authenticated: false,
+  hasAuthenticatedOnce: false,
+  connecting: false,
+  lastSessionRefreshAt: 0,
+  lastSocketActivityAt: 0,
+  foregroundProbe: null,
+  restoringSession: null,
   connectionReady: false,
   projectId: null,
   projects: [],
@@ -580,6 +586,10 @@ setLoginStatus(t("login.connecting"), "progress");
 void connect();
 
 async function connect(token) {
+  if (state.connecting && !token) return;
+  state.connecting = true;
+  state.restoringSession = null;
+  state.foregroundProbe = null;
   const generation = ++state.generation;
   state.connectionReady = false;
   clearTimeout(state.reconnectTimer);
@@ -589,6 +599,7 @@ async function connect(token) {
   if (state.socket) {
     state.socket.onclose = null;
     state.socket.close();
+    state.socket = null;
   }
 
   state.authenticated = false;
@@ -597,42 +608,46 @@ async function connect(token) {
   setLoginStatus(t("login.connecting"), "progress");
   setConnectionStatus("connecting", "connection.connecting");
 
+  const skipAuth = state.hasAuthenticatedOnce && !token;
   try {
-    let response;
-    try {
-      response = token
-        ? await fetch("/auth/login", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ token }),
-          cache: "no-store",
-        })
-        : await fetch("/auth/session", { cache: "no-store" });
-    } catch {
-      throw new Error(t("login.noResponse"));
-    }
-    if (generation !== state.generation) return;
-    if (response.status === 401) {
-      state.reconnectAllowed = false;
-      elements.connectButton.disabled = false;
-      showLogin();
-      setLoginStatus(token ? t("login.tokenInvalid") : t("login.required"), token ? "error" : null);
-      return;
-    }
-    if (!response.ok) throw new Error(t("login.unavailable"));
-    const authentication = await response.json();
-    if (generation !== state.generation) return;
-    elements.tokenInput.value = "";
-    const returnTo = new URLSearchParams(location.search).get("returnTo");
-    if (returnTo?.startsWith("/view?")) {
-      const target = new URL(returnTo, location.origin);
-      if (target.origin === location.origin && target.pathname === "/view") {
-        location.replace(target.href);
+    if (!skipAuth) {
+      let response;
+      try {
+        response = token
+          ? await fetch("/auth/login", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ token }),
+            cache: "no-store",
+          })
+          : await fetch("/auth/session", { cache: "no-store" });
+      } catch {
+        throw new Error(t("login.noResponse"));
+      }
+      if (generation !== state.generation) return;
+      if (response.status === 401) {
+        requireLogin(generation);
+        setLoginStatus(token ? t("login.tokenInvalid") : t("login.required"), token ? "error" : null);
         return;
+      }
+      if (!response.ok) throw new Error(t("login.unavailable"));
+      await response.json();
+      if (generation !== state.generation) return;
+      state.hasAuthenticatedOnce = true;
+      state.lastSessionRefreshAt = Date.now();
+      elements.tokenInput.value = "";
+      const returnTo = new URLSearchParams(location.search).get("returnTo");
+      if (returnTo?.startsWith("/view?")) {
+        const target = new URL(returnTo, location.origin);
+        if (target.origin === location.origin && target.pathname === "/view") {
+          location.replace(target.href);
+          return;
+        }
       }
     }
   } catch (error) {
     if (generation !== state.generation) return;
+    state.connecting = false;
     setLoginStatus(errorMessage(error), "error");
     elements.connectButton.disabled = false;
     setConnectionStatus("disconnected", "connection.disconnected");
@@ -643,6 +658,7 @@ async function connect(token) {
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(`${protocol}//${location.host}/ws`);
   state.socket = socket;
+  let hasOpened = false;
 
   socket.addEventListener("message", (event) => {
     if (generation === state.generation) handleSocketMessage(event.data);
@@ -650,6 +666,10 @@ async function connect(token) {
 
   socket.addEventListener("open", async () => {
     if (generation !== state.generation) return;
+    hasOpened = true;
+    state.connecting = false;
+    state.lastSocketActivityAt = Date.now();
+    void refreshSession(generation);
     try {
       state.authenticated = true;
       setLoginStatus("");
@@ -657,40 +677,39 @@ async function connect(token) {
       showApp();
       setConnectionStatus("connecting", "connection.restoring");
       void slashCommands.load();
-      await loadProjects(generation);
+      const projectId = state.projectId;
+      const sessionId = state.sessionId;
+      const openGeneration = projectId && sessionId ? beginOpenIntent(projectId, sessionId) : null;
+      const buffer = openGeneration === null ? null : { generation, openGeneration, projectId, sessionId, events: [] };
+      state.restoringSession = buffer;
+      const projects = loadProjects(generation, { loadSessionList: false });
+      const resumed = buffer ? request("session.resume", {
+        projectId, sessionId, acceptLoadingStates: true,
+      }, REQUEST_TIMEOUT_MS, () => { buffer.events = []; }) : Promise.resolve(null);
+      // Handle both outcomes before applying either result; a removed project invalidates the open intent.
+      const [listed, restored] = await Promise.allSettled([projects, resumed]);
       if (generation !== state.generation || socket.readyState !== WebSocket.OPEN) return;
-      if (state.sessionId) {
-        const projectId = state.projectId;
-        const sessionId = state.sessionId;
-        const openGeneration = beginOpenIntent(projectId, sessionId);
-        let opened;
-        try {
-          opened = await request("session.resume", {
-            projectId,
-            sessionId,
-            acceptLoadingStates: true,
-          });
-        } catch (error) {
-          // Another device moved the session during restoration: the page has returned to the session list,
-          // but the connection itself is healthy.
-          if (openGeneration === state.openGeneration) throw error;
-        } finally {
-          finishOpenIntent(openGeneration);
-        }
-        if (generation !== state.generation || socket.readyState !== WebSocket.OPEN) return;
-        // Ignore a late result when the open intent is invalidated, but allow the connection to finish restoring.
-        if (openGeneration === state.openGeneration) {
-          if (projectId !== state.projectId || sessionId !== state.sessionId) return;
+      if (listed.status === "rejected") throw listed.reason;
+      // The server keeps this stateful request behind session.resume; the selected project is now authoritative.
+      if (state.projectId) void loadSessions().catch(() => {});
+      try {
+        if (buffer && openGeneration === state.openGeneration &&
+            projectId === state.projectId && sessionId === state.sessionId) {
+          if (restored.status === "rejected") throw restored.reason;
+          const opened = restored.value;
           applySessionResumeResult(opened, sessionId, {
             preserveAttachments: true,
             retryDeferred: false,
           });
+          if (state.restoringSession === buffer) state.restoringSession = null;
+          for (const event of buffer.events) handleServerEvent(event);
           if (opened.notice) showNotice(localize(opened.notice), {
-            lifetime: "persistent",
-            tone: "warning",
-            key: "host-memory-degraded",
+            lifetime: "persistent", tone: "warning", key: "host-memory-degraded",
           });
         }
+      } finally {
+        if (buffer && state.restoringSession === buffer) state.restoringSession = null;
+        if (openGeneration !== null) finishOpenIntent(openGeneration);
       }
       state.connectionReady = true;
       updateControls();
@@ -702,6 +721,7 @@ async function connect(token) {
       updateControls();
     } catch (error) {
       if (generation !== state.generation) return;
+      state.restoringSession = null;
       const message = errorMessage(error);
       setLoginStatus(message, "error");
       elements.connectButton.disabled = false;
@@ -721,8 +741,10 @@ async function connect(token) {
     }
   });
 
-  socket.addEventListener("close", () => {
+  socket.addEventListener("close", async () => {
     if (generation !== state.generation) return;
+    state.connecting = false;
+    state.restoringSession = null;
     state.metrics = null;
     renderSessionMetrics();
     state.socket = null;
@@ -740,6 +762,17 @@ async function connect(token) {
     setConnectionStatus("disconnected", "connection.disconnected");
     updateControls();
 
+    if (skipAuth && !hasOpened) {
+      state.connecting = true;
+      try {
+        const response = await fetch("/auth/session", { cache: "no-store" });
+        if (generation !== state.generation) return;
+        if (response.status === 401) { requireLogin(generation); return; }
+        if (response.ok) state.lastSessionRefreshAt = Date.now();
+      } catch { /* Network failures retain automatic recovery. */ }
+      finally { if (generation === state.generation) state.connecting = false; }
+    }
+    if (generation !== state.generation) return;
     if (state.reconnectAllowed) {
       if (!elements.appView.hidden) {
         showNotice(t("connection.interrupted"), {
@@ -753,6 +786,59 @@ async function connect(token) {
   });
 }
 
+function requireLogin(generation) {
+  if (generation !== state.generation) return;
+  state.generation++;
+  state.hasAuthenticatedOnce = false;
+  state.reconnectAllowed = false;
+  state.connecting = false;
+  state.authenticated = false;
+  state.connectionReady = false;
+  state.restoringSession = null;
+  clearTimeout(state.reconnectTimer);
+  state.reconnectTimer = null;
+  clearSessionResumeTimer();
+  const socket = state.socket;
+  state.socket = null;
+  rejectPending(new Error(t("login.required")));
+  socket?.close();
+  elements.connectButton.disabled = false;
+  showLogin();
+  setLoginStatus(t("login.required"));
+  updateControls();
+}
+
+async function refreshSession(generation) {
+  if (Date.now() - state.lastSessionRefreshAt < 6 * 60 * 60_000) return;
+  try {
+    const response = await fetch("/auth/session", { cache: "no-store" });
+    if (generation !== state.generation) return;
+    if (response.status === 401) requireLogin(generation);
+    else if (response.ok) state.lastSessionRefreshAt = Date.now();
+  } catch { /* Retry at the next successful connection. */ }
+}
+
+async function recoverForegroundConnection() {
+  if (!state.reconnectAllowed || elements.appView.hidden || state.connecting || state.foregroundProbe) return;
+  const socket = state.socket;
+  if (!socket || socket.readyState >= WebSocket.CLOSING) { void connect(); return; }
+  if (socket.readyState !== WebSocket.OPEN) return;
+  if (Date.now() - state.lastSocketActivityAt >= 3_000) {
+    const generation = state.generation;
+    const probe = request("connection.ping", {}, 4_000);
+    state.foregroundProbe = probe;
+    try { await probe; }
+    catch {
+      if (generation === state.generation) void connect();
+      return;
+    } finally {
+      if (state.foregroundProbe === probe) state.foregroundProbe = null;
+    }
+    if (generation !== state.generation) return;
+  }
+  if (state.authenticated) void refreshSessionMetrics();
+}
+
 function scheduleReconnect() {
   if (!state.reconnectAllowed || state.reconnectTimer) return;
   state.reconnectTimer = setTimeout(() => {
@@ -762,6 +848,7 @@ function scheduleReconnect() {
 }
 
 function handleSocketMessage(source) {
+  state.lastSocketActivityAt = Date.now();
   let message;
   try {
     message = JSON.parse(String(source));
@@ -776,6 +863,7 @@ function handleSocketMessage(source) {
     state.pendingRequests.delete(message.requestId);
     clearTimeout(pending.timer);
     if (message.ok) {
+      pending.onResponse?.();
       pending.resolve(message.data);
     } else {
       const error = new Error(localize(message.error?.text, message.error?.message || t("request.failed")));
@@ -795,7 +883,7 @@ function handleSocketMessage(source) {
   }
 }
 
-function request(type, payload = {}) {
+function request(type, payload = {}, timeoutMs = REQUEST_TIMEOUT_MS, onResponse) {
   const socket = state.socket;
   if (!socket || socket.readyState !== WebSocket.OPEN) {
     return Promise.reject(new Error(t("connection.notConnected")));
@@ -813,8 +901,8 @@ function request(type, payload = {}) {
       if (state.socket === socket) {
         socket.close(4000, "Request timeout");
       }
-    }, REQUEST_TIMEOUT_MS);
-    state.pendingRequests.set(requestId, { resolve, reject, timer });
+    }, timeoutMs);
+    state.pendingRequests.set(requestId, { resolve, reject, timer, onResponse });
     socket.send(JSON.stringify({ type, requestId, ...payload }));
   });
 }
@@ -827,7 +915,7 @@ function rejectPending(error) {
   state.pendingRequests.clear();
 }
 
-async function loadProjects(generation = state.generation) {
+async function loadProjects(generation = state.generation, { loadSessionList = true } = {}) {
   const data = await request("projects.list");
   if (generation !== state.generation) return;
   const projects = Array.isArray(data?.projects) ? data.projects : [];
@@ -873,7 +961,7 @@ async function loadProjects(generation = state.generation) {
     resetCurrentSession();
     showEmpty("empty.chooseSession");
   }
-  await loadSessions();
+  if (loadSessionList) await loadSessions();
 }
 
 async function loadSessions({ append = false } = {}) {
@@ -935,12 +1023,14 @@ async function loadSessions({ append = false } = {}) {
 
 /** Starts one create or open operation from the page, invalidating any earlier open still in flight. */
 function beginOpenIntent(projectId, sessionId) {
+  state.restoringSession = null;
   const generation = ++state.openGeneration;
   state.openIntent = { generation, projectId, sessionId };
   return generation;
 }
 
 function invalidateOpenIntent() {
+  state.restoringSession = null;
   state.openGeneration += 1;
   state.openIntent = null;
 }
@@ -2072,6 +2162,18 @@ async function stopTask() {
 }
 
 function handleServerEvent(event, replay = false) {
+  const pendingRequestEvent = event.type === "approval.requested" ||
+    event.type === "approval.resolved" || event.type === "interaction.requested" ||
+    event.type === "interaction.resolved";
+  // A late frame from a detached session cannot update the new view; pending requests remain global.
+  if (event.sessionId && event.sessionId !== state.sessionId && !pendingRequestEvent) return;
+  const restoring = state.restoringSession;
+  if (!replay && restoring && event.type !== "sessions.changed" &&
+      restoring.generation === state.generation && restoring.openGeneration === state.openGeneration &&
+      event.sessionId === restoring.sessionId) {
+    restoring.events.push(event);
+    return;
+  }
   // A queued background task is allowed through when memory measurement degrades. The notice persists with task.starting and must reappear on replay.
   if (
     event.type === "task.starting" && event.sessionId === state.sessionId &&
@@ -2084,9 +2186,6 @@ function handleServerEvent(event, replay = false) {
     });
   }
   const loadingHandled = handleLoadingSessionEvent(event, replay);
-  const pendingRequestEvent = event.type === "approval.requested" ||
-    event.type === "approval.resolved" || event.type === "interaction.requested" ||
-    event.type === "interaction.resolved";
   if (loadingHandled && !pendingRequestEvent) return;
   if (isTaskProgressEvent(event.type)) {
     clearNotice(taskNoticeKey("retry", event.taskId || event.sessionId));
@@ -4356,9 +4455,13 @@ function renderSessionMetrics() {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) void refreshSessionMetrics();
+  if (!document.hidden) void recoverForegroundConnection();
 });
 
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) void recoverForegroundConnection();
+});
+window.addEventListener("online", () => { void recoverForegroundConnection(); });
 
 // Align the first desktop-sidebar row with the actual height of the right header, following banners, fonts, and window changes.
 const conversationHeader = document.querySelector(".app-header");

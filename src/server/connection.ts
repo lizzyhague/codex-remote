@@ -18,6 +18,8 @@ import {
   type BrowserRequest,
 } from "./protocol.ts";
 import {
+  sliceBrowserTaskPage,
+  type BrowserTaskSnapshot,
   toBrowserOpenedSession,
   toBrowserSessionPage,
   toBrowserTasks,
@@ -38,8 +40,6 @@ import { redactHostPaths } from "../attachments/path-redaction.ts";
 import { listModels } from "../app-server/models.ts";
 import { listPermissionOptions } from "../app-server/permissions.ts";
 import { englishText, localText, type LocalText } from "../shared/local-text.ts";
-
-const HISTORY_PAGE_SIZE = 20;
 
 export interface BrowserSocket {
   send(data: string): void;
@@ -143,9 +143,9 @@ export class BrowserConnection {
     return this.#authenticated;
   }
 
-  receiveText(source: string): void {
+  receiveText(source: string): boolean {
     if (this.#disconnected) {
-      return;
+      return false;
     }
     let request: BrowserRequest;
     try {
@@ -157,17 +157,22 @@ export class BrowserConnection {
           requestId: error.requestId,
           error: { code: error.code, message: error.message },
         });
-        return;
+        return false;
       }
       this.#send({
         type: "error",
         requestId: null,
         error: { code: "internal_error", ...publicError(error) },
       });
-      return;
+      return false;
     }
 
-    if (request.type === "settings.models" || request.type === "settings.permissions") {
+    if (request.type === "connection.ping") {
+      this.#send({ type: "response", requestId: request.requestId, ok: true, data: {} });
+      return true;
+    }
+    if (request.type === "settings.models" || request.type === "settings.permissions" ||
+        request.type === "projects.list" || request.type === "commands.list" || request.type === "settings.get") {
       const operation = this.#process(request, false).catch((error: unknown) => {
         this.#send({
           type: "error",
@@ -177,7 +182,7 @@ export class BrowserConnection {
       });
       this.#backgroundRequests.add(operation);
       void operation.finally(() => this.#backgroundRequests.delete(operation));
-      return;
+      return true;
     }
 
     this.#queue = this.#queue.then(() => this.#process(request)).catch((error: unknown) => {
@@ -187,6 +192,7 @@ export class BrowserConnection {
         error: { code: "internal_error", ...publicError(error) },
       });
     });
+    return true;
   }
 
   async whenIdle(): Promise<void> {
@@ -221,6 +227,7 @@ export class BrowserConnection {
 
   async #dispatch(request: BrowserRequest): Promise<unknown> {
     switch (request.type) {
+      case "connection.ping": return {};
       case "projects.list":
         return { projects: await this.#services.projects.list() };
       case "sessions.list":
@@ -480,13 +487,12 @@ export class BrowserConnection {
       this.#detachSession();
     }
     this.#requireOpenCurrent(generation);
-    const visibleStart = Math.max(0, managed.opened.turns.length - HISTORY_PAGE_SIZE);
-    this.#olderTurns = managed.opened.turns.slice(0, visibleStart);
-    const visibleTurns = managed.opened.turns.slice(visibleStart);
+    const page = sliceBrowserTaskPage(managed.opened.turns, mappings);
+    this.#olderTurns = page.olderTurns;
     return {
       ...this.#browserOpenedSession(
         { ...managed.opened, activeTurnId: managed.activeTaskId },
-        visibleTurns,
+        page.tasks,
         mappings,
       ),
       activeTaskId: managed.activeTaskId,
@@ -502,14 +508,15 @@ export class BrowserConnection {
 
   #browserOpenedSession(
     opened: OpenedSession,
-    visibleTurns: OpenedSession["turns"],
+    tasks: BrowserTaskSnapshot[],
     mappings: ReturnType<SessionWorkerManager["peekAttachmentMappings"]> = [],
   ) {
     const result = toBrowserOpenedSession(
       opened,
-      visibleTurns,
+      [],
       this.#olderTurns.length > 0,
       mappings,
+      tasks,
     );
     // The Worker snapshot may predate the latest pin operation; use the shared list's current value before sending it.
     result.session.marked = this.#services.sessions.isMarked(opened.session.id);
@@ -525,11 +532,10 @@ export class BrowserConnection {
     request: Extract<BrowserRequest, { type: "history.older" }>,
   ): { tasks: ReturnType<typeof toBrowserTasks>; hasOlder: boolean } {
     this.#requireSessionTarget(request);
-    const start = Math.max(0, this.#olderTurns.length - HISTORY_PAGE_SIZE);
-    const turns = this.#olderTurns.slice(start);
-    this.#olderTurns.length = start;
+    const page = sliceBrowserTaskPage(this.#olderTurns, this.#historyMappings());
+    this.#olderTurns = page.olderTurns;
     return {
-      tasks: toBrowserTasks(turns, this.#historyMappings()),
+      tasks: page.tasks,
       hasOlder: this.#olderTurns.length > 0,
     };
   }

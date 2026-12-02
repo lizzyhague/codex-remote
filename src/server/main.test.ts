@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 
 import { TrashStore } from "../sessions/trash-store.ts";
 import { MAX_TIMER_DELAY_MS } from "../workers/manager.ts";
-import { readOfflineGraceMs } from "./main.ts";
+import { readOfflineGraceMs, readWsCompression } from "./main.ts";
 
 // Start the child from a source copy: the service publishes and prunes public/.web-assets when it begins
 // listening, and must not touch the repository copy (which is the live service directory when deployed).
@@ -325,4 +325,12 @@ test("an offline grace beyond the timer limit fails startup with the allowed ran
   assert.doesNotMatch(service.output().stderr, /TimeoutOverflowWarning/);
   assert.doesNotMatch(service.output().stdout, /is listening/);
   assert.deepEqual(leftovers, [], "目录子进程已被清理");
+});
+
+
+test("WebSocket compression defaults on and validates explicit boolean values", () => {
+  assert.equal(readWsCompression(undefined), true);
+  for (const source of ["1", "true", "on", " TRUE "]) assert.equal(readWsCompression(source), true);
+  for (const source of ["0", "false", "off", " OFF "]) assert.equal(readWsCompression(source), false);
+  for (const source of ["", "yes", "2"]) assert.throws(() => readWsCompression(source), /CODEX_REMOTE_WS_COMPRESSION/u);
 });

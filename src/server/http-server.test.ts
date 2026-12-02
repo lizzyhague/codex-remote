@@ -810,3 +810,43 @@ test("an incomplete frontend fails startup instead of being served or published"
   await assert.rejects(server.listen(0), /Missing public asset: sw\.js/u);
   await assert.rejects(readdir(path.join(webRoot, ".web-assets")), { code: "ENOENT" });
 });
+
+for (const wsCompression of [true, false]) {
+  test(`WebSocket compression ${wsCompression} negotiates and transfers large payloads`, { timeout: 5000 }, async (t) => {
+    const services = emptyServices(new EmptyTransport());
+    const name = "project-" + "x".repeat(20_000);
+    services.projects.list = async () => [{ id: "projects/demo", rootId: "projects", name }];
+    const server = new RemoteWebSocketServer({ token: "test-secret", services, webRoot: WEB_ROOT, wsCompression });
+    const address = await server.listen(0);
+    t.after(() => server.close());
+    const cookie = await loginCookie(address);
+    const socket = new WebSocket(`ws://${address.host}:${address.port}/ws`, { headers: { cookie } });
+    t.after(() => socket.terminate());
+    await once(socket, "open");
+    assert.equal(socket.extensions.includes("permessage-deflate"), wsCompression);
+    const result = await sendRequest(socket, { type: "projects.list", requestId: "list", padding: "x".repeat(5000) }) as { data: { projects: { name: string }[] } };
+    assert.equal(result.data.projects[0]!.name, name);
+  });
+}
+
+for (const reset of ["none", "invalid", "valid", "pong"] as const) {
+  test(`heartbeat tolerates three unanswered probes and resets for ${reset}`, { timeout: 5000 }, async (t) => {
+    const server = new RemoteWebSocketServer({ token: "test-secret", services: emptyServices(new EmptyTransport()),
+      webRoot: WEB_ROOT, heartbeatIntervalMs: 60, heartbeatMaxMissed: 3 });
+    const address = await server.listen(0);
+    t.after(() => server.close());
+    const cookie = await loginCookie(address);
+    const socket = new WebSocket(`ws://${address.host}:${address.port}/ws`, { headers: { cookie }, autoPong: false });
+    t.after(() => socket.terminate());
+    let probes = 0;
+    socket.on("ping", () => {
+      probes++;
+      if (reset === "invalid") socket.send('{"type":"unknown","requestId":"bad"}');
+      if (probes === 3 && reset === "valid") socket.send('{"type":"connection.ping","requestId":"ok"}');
+      if (probes === 3 && reset === "pong") socket.pong();
+    });
+    await once(socket, "open");
+    await once(socket, "close");
+    assert.equal(probes, reset === "valid" || reset === "pong" ? 6 : 3);
+  });
+}

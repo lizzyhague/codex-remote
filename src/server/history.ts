@@ -12,6 +12,9 @@ import {
 } from "../attachments/private-paths.ts";
 import { publicTurnErrorMessage } from "./public-output.ts";
 
+export const HISTORY_PAGE_SIZE = 20;
+export const HISTORY_PAGE_BYTE_BUDGET = 512 * 1_024;
+
 export type BrowserSessionSummary = Omit<SessionSummary, "sessionId">;
 
 export type BrowserTimelineItem = {
@@ -55,10 +58,11 @@ export function toBrowserOpenedSession(
   visibleTurns: Turn[] = opened.turns,
   hasOlder = false,
   mappings: readonly AttachmentDisplayMapping[] = [],
+  tasks: BrowserTaskSnapshot[] = toBrowserTasks(visibleTurns, mappings),
 ): BrowserOpenedSession {
   return {
     session: toBrowserSessionSummary(opened.session),
-    tasks: toBrowserTasks(visibleTurns, mappings),
+    tasks,
     activeTaskId: opened.activeTurnId,
     hasOlder,
   };
@@ -172,4 +176,25 @@ function userMessageContent(
   return splitUserMessageContent(
     item.content.map((part) => part.type === "text" ? part.text : null),
   );
+}
+
+/** Slice complete turns using only the filtered, redacted browser JSON size. */
+export function sliceBrowserTaskPage(
+  turns: Turn[], mappings: readonly AttachmentDisplayMapping[] = [],
+  maxTurns = HISTORY_PAGE_SIZE, byteBudget = HISTORY_PAGE_BYTE_BUDGET,
+): { tasks: BrowserTaskSnapshot[]; olderTurns: Turn[] } {
+  if (!Number.isSafeInteger(maxTurns) || maxTurns < 1) throw new RangeError("Invalid history page limit.");
+  const tasks: BrowserTaskSnapshot[] = [];
+  let start = turns.length;
+  let bytes = 2;
+  while (start > 0 && tasks.length < maxTurns) {
+    const task = toBrowserTask(turns[start - 1]!, mappings);
+    const size = Buffer.byteLength(JSON.stringify(task), "utf8") + (tasks.length ? 1 : 0);
+    if (tasks.length && bytes + size > byteBudget) break;
+    tasks.push(task);
+    bytes += size;
+    start--;
+  }
+  tasks.reverse();
+  return { tasks, olderTurns: turns.slice(0, start) };
 }

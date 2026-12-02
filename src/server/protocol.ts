@@ -35,6 +35,7 @@ type BrowserSessionTarget = {
 };
 
 export type BrowserRequest =
+  | { type: "connection.ping"; requestId: string }
   | { type: "projects.list"; requestId: string }
   | {
     type: "sessions.list";
@@ -246,6 +247,8 @@ export function parseBrowserRequest(source: string): BrowserRequest {
       }
       return update;
     }
+    case "connection.ping":
+      return { type: "connection.ping", requestId };
     case "projects.list":
       return { type: "projects.list", requestId };
     case "sessions.list":

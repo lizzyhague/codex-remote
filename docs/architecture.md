@@ -81,6 +81,15 @@ promise.
 
 ## Sessions and tasks
 
+Browser history loads up to 20 complete turns per page with a 512 KiB soft budget after display filtering
+and attachment path redaction. A single oversized turn stays complete. WebSocket compression is enabled
+by default and can be disabled with `CODEX_REMOTE_WS_COMPRESSION`. Heartbeats tolerate three unanswered
+probes at 30-second intervals. Returning to the foreground or regaining network access probes stale
+connections and reconnects immediately when needed. Authenticated pages reconnect without a preliminary
+HTTP session check; successful connections silently renew the cookie when six hours have passed since
+the last renewal. Project lists and current-session restoration start together; live events wait for the
+snapshot and project validation before being applied.
+
 Once a message is accepted, the page can be closed; the task continues in its own worker until it completes,
 is stopped, meets an approval no one answers, or the worker fails. When a session is reopened, completed
 history is restored from Codex and partial output of the running part is replayed from the event log.

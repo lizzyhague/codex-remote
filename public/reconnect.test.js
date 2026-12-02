@@ -51,6 +51,7 @@ function harness() {
     MAX_ATTACHMENT_BYTES: 25 * 1024 * 1024, MAX_MESSAGE_ATTACHMENTS: 100,
     PROJECT_KEY: "project", ATTACHMENT_DRAFTS_KEY: "drafts",
     state: {
+      hasAuthenticatedOnce: false, connecting: false, lastSessionRefreshAt: Date.now(), lastSocketActivityAt: Date.now(),
       generation: 0, socket: null, reconnectAllowed: true, reconnectTimer: null,
       authenticated: false, connectionReady: false, projectId: "project-1", sessionId: "session-1",
       composerProjectId: "project-1", composerSessionId: "session-1",
@@ -103,6 +104,7 @@ function harness() {
     },
     WebSocket: class {
       static OPEN = 1;
+      static CLOSING = 2;
       readyState = 0;
       listeners = {};
       constructor() { sockets.push(this); }
@@ -354,22 +356,28 @@ for (const outcome of ["success", "failure"]) {
 }
 
 for (const projects of [[], [{ id: "project-2", name: "Other" }]]) {
-  test(`reconnecting after the open session's project left the whitelist (${projects.length} left) settles without another reconnect`, async () => {
-    const h = harness();
-    const { context, gates, sockets } = h;
-    const listed = deferred();
-    gates.set("projects.list", listed);
-    listed.resolve({ projects });
-    await h.connect();
+  for (const outcome of ["success", "failure"]) {
+    test(`reconnecting after the open session's project left the whitelist (${projects.length} left, resume ${outcome}) settles without another reconnect`, async () => {
+      const h = harness();
+      const { context, gates, sockets } = h;
+      const listed = deferred();
+      gates.set("projects.list", listed);
+      listed.resolve({ projects });
+      const resumed = deferred();
+      gates.set("session.resume", resumed);
+      resumed.resolve(outcome === "success" ? { session: { id: "session-1" }, tasks: [] }
+        : { failure: { code: "project_not_found", message: "Unavailable project" } });
+      await h.connect();
 
-    assert.equal(context.state.sessionId, null, "失效挂载被解除");
-    assert.equal(context.state.projectId, projects[0]?.id ?? null);
-    assert.equal(h.requests.some((request) => request.type === "session.resume"), false);
-    assert.equal(context.state.connectionReady, true);
-    assert.equal(sockets.length, 1, "不再主动断开重连");
-    assert.equal(sockets[0].readyState, 1);
-    assert.deepEqual(h.notices, ["当前会话所在的项目已不可用，已退出该会话。"]);
-  });
+      assert.equal(context.state.sessionId, null, "失效挂载被解除");
+      assert.equal(context.state.projectId, projects[0]?.id ?? null);
+      assert.equal(h.requests.some((request) => request.type === "session.resume"), true);
+      assert.equal(context.state.connectionReady, true);
+      assert.equal(sockets.length, 1, "不再主动断开重连");
+      assert.equal(sockets[0].readyState, 1);
+      assert.deepEqual(h.notices, ["当前会话所在的项目已不可用，已退出该会话。"]);
+    });
+  }
 }
 
 test("initial connection without a selected session still opens the session list", async () => {
@@ -471,4 +479,55 @@ test("navigation and send controls stay disabled until restoration and uploads f
     disabled: true,
     reason: "这个项目有正在执行的任务，暂时不能整理会话。",
   });
+});
+
+test("parallel restoration buffers snapshot-following deltas and approvals until projects are known", async () => {
+  const h = harness();
+  const { context, gates, sockets } = h;
+  const projects = deferred();
+  const resumed = deferred();
+  gates.set("projects.list", projects);
+  gates.set("session.resume", resumed);
+  const received = [];
+  context.handleLoadingSessionEvent = () => false;
+  context.isTaskProgressEvent = () => false;
+  context.appendAssistantDelta = (_id, delta) => received.push(["delta", delta]);
+  context.completeAssistant = (_id, text) => received.push(["complete", text]);
+  context.addApproval = (approval) => received.push(["approval", approval.id]);
+  context.removeApproval = (id) => received.push(["resolved", id]);
+  vm.runInContext(section("function handleServerEvent(", "function handleLoadingSessionEvent("), context);
+  await context.connect();
+  const opening = sockets[0].open();
+  await tick();
+  assert.ok(h.requests.some((request) => request.type === "projects.list"));
+  assert.ok(h.requests.some((request) => request.type === "session.resume"));
+  const emit = (event) => sockets[0].listeners.message({ data: JSON.stringify({ type: "event", event: { sessionId: "session-1", ...event } }) });
+  emit({ type: "message.delta", itemId: "reply", delta: "covered by snapshot" });
+  resumed.resolve({ session: { id: "session-1" }, tasks: [], replayEvents: [{ type: "message.delta", sessionId: "session-1", itemId: "reply", delta: "replay" }] });
+  await tick();
+  emit({ type: "message.delta", itemId: "reply", delta: "new" });
+  emit({ type: "approval.requested", approval: { id: "p" } });
+  emit({ type: "message.completed", itemId: "reply", text: "complete" });
+  emit({ type: "approval.resolved", approvalId: "p" });
+  assert.deepEqual(received, []);
+  projects.resolve({ projects: [{ id: "project-1" }] });
+  await opening;
+  assert.deepEqual(received, [["delta", "replay"], ["delta", "new"], ["approval", "p"], ["complete", "complete"], ["resolved", "p"]]);
+  assert.equal(context.state.restoringSession, null);
+  assert.equal(context.state.connectionReady, true);
+});
+
+
+test("late output from a detached session is ignored while pending requests stay global", () => {
+  const h = harness();
+  const received = [];
+  h.context.handleLoadingSessionEvent = () => false;
+  h.context.isTaskProgressEvent = () => false;
+  h.context.appendAssistantDelta = () => received.push("delta");
+  h.context.addApproval = (approval) => received.push(approval.id);
+  vm.runInContext(section("function handleServerEvent(", "function handleLoadingSessionEvent("), h.context);
+  h.context.state.sessionId = "new-session";
+  h.context.handleServerEvent({ type: "message.delta", sessionId: "session-1", delta: "old" });
+  h.context.handleServerEvent({ type: "approval.requested", sessionId: "session-1", approval: { id: "global-approval" } });
+  assert.deepEqual(received, ["global-approval"]);
 });

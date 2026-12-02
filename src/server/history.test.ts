@@ -7,7 +7,7 @@ import {
   formatPrivateAttachmentPathsBlock,
   PRIVATE_ATTACHMENT_INPUT_PREFIX,
 } from "../attachments/private-paths.ts";
-import { collectHistoryAttachmentRecords, toBrowserTasks } from "./history.ts";
+import { collectHistoryAttachmentRecords, toBrowserTasks, sliceBrowserTaskPage, HISTORY_PAGE_BYTE_BUDGET } from "./history.ts";
 import { PUBLIC_TURN_ERROR_TEXT } from "./public-output.ts";
 
 test("marks only ordinary user turns for input restoration", () => {
@@ -307,3 +307,33 @@ function userMessage(id: string, ...parts: string[]): ThreadItem {
     content: parts.map((text) => ({ type: "text", text, text_elements: [] })),
   };
 }
+
+
+test("browser history pages budget public UTF-8 JSON with brackets and commas", () => {
+  const turns = [turn("one", [userMessage("u1", "\u754c")]), turn("two", [userMessage("u2", "\u754c")])];
+  const budget = Buffer.byteLength(JSON.stringify(toBrowserTasks(turns)));
+  assert.equal(sliceBrowserTaskPage(turns, [], 20, budget).tasks.length, 2);
+  const page = sliceBrowserTaskPage(turns, [], 20, budget - 1);
+  assert.equal(page.tasks.length, 1);
+  assert.deepEqual(page.olderTurns, [turns[0]]);
+});
+
+test("browser history ignores hidden tool and reasoning bytes when choosing a page", () => {
+  const turns = Array.from({ length: 25 }, (_, i) => turn(String(i), [
+    userMessage(`u${i}`, "small"),
+    { type: "reasoning", id: `r${i}`, summary: ["x".repeat(HISTORY_PAGE_BYTE_BUDGET)], content: [] },
+  ]));
+  const page = sliceBrowserTaskPage(turns);
+  assert.equal(page.tasks.length, 20);
+  assert.equal(page.olderTurns.length, 5);
+  assert.ok(Buffer.byteLength(JSON.stringify(page.tasks)) < HISTORY_PAGE_BYTE_BUDGET);
+});
+
+test("browser history preserves a single oversized turn and pages the rest without gaps", () => {
+  const turns = Array.from({ length: 3 }, (_, i) => turn(String(i), [userMessage(`u${i}`, "x".repeat(HISTORY_PAGE_BYTE_BUDGET))]));
+  const latest = sliceBrowserTaskPage(turns);
+  const older = sliceBrowserTaskPage(latest.olderTurns);
+  const first = sliceBrowserTaskPage(older.olderTurns);
+  assert.deepEqual([...first.tasks, ...older.tasks, ...latest.tasks].map((task) => task.id), ["0", "1", "2"]);
+  assert.equal(latest.tasks[0]!.items[0]!.text.length, HISTORY_PAGE_BYTE_BUDGET);
+});

@@ -39,6 +39,8 @@ export type RemoteWebSocketServerOptions = {
   services: BrowserConnectionServices;
   fileRoots?: string[];
   heartbeatIntervalMs?: number;
+  heartbeatMaxMissed?: number;
+  wsCompression?: boolean;
   /** Additional allowed browser Origins. Requests sharing the Host origin are always allowed. */
   allowedOrigins?: string[];
   webRoot?: string;
@@ -47,7 +49,7 @@ export type RemoteWebSocketServerOptions = {
 
 const DEFAULT_WEB_ROOT = fileURLToPath(new URL("../../public/", import.meta.url));
 
-/** Connections that miss a pong are treated as disconnected, enabling accurate offline approval grace periods. */
+/** Connections that exhaust their heartbeat allowance are disconnected before offline approval grace begins. */
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 
 /** Send-buffer limit for browsers that stop reading; disconnect above it to bound backend memory. */
@@ -93,6 +95,7 @@ export class RemoteWebSocketServer {
   readonly #fileRoots: readonly string[];
   readonly #services: BrowserConnectionServices;
   readonly #heartbeatIntervalMs: number;
+  readonly #heartbeatMaxMissed: number;
   readonly #allowedOrigins: ReadonlySet<string>;
   readonly #webRoot: string;
   /** Loaded and fixed at listen(); later frontend worktree changes require a restart. */
@@ -113,6 +116,10 @@ export class RemoteWebSocketServer {
     this.#auth = new CookieAuth(options.token);
     this.#fileRoots = options.fileRoots ?? [];
     this.#services = options.services;
+    this.#heartbeatMaxMissed = options.heartbeatMaxMissed ?? 3;
+    if (!Number.isSafeInteger(this.#heartbeatMaxMissed) || this.#heartbeatMaxMissed < 1) {
+      throw new Error("heartbeatMaxMissed must be a positive safe integer.");
+    }
     this.#heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.#allowedOrigins = new Set(options.allowedOrigins ?? []);
     this.#webRoot = options.webRoot ?? DEFAULT_WEB_ROOT;
@@ -127,7 +134,14 @@ export class RemoteWebSocketServer {
     this.#webSockets = new WebSocketServer({
       noServer: true,
       maxPayload: MAX_BROWSER_MESSAGE_BYTES,
-      perMessageDeflate: false,
+      perMessageDeflate: options.wsCompression === false ? false : {
+        threshold: 1_024,
+        zlibDeflateOptions: { level: 3 },
+        zlibInflateOptions: { chunkSize: 10 * 1_024 },
+        clientNoContextTakeover: true,
+        serverNoContextTakeover: true,
+        concurrencyLimit: 10,
+      },
     });
 
     this.#http.on("upgrade", (request, socket, head) => {
@@ -538,16 +552,16 @@ export class RemoteWebSocketServer {
 
     // TCP often remains half-open when a phone changes networks or sleeps. Without heartbeats, the backend detects
     // death only after the kernel timeout and cannot accurately start the offline approval grace period.
-    let responsive = true;
+    let missedPongs = 0;
     webSocket.on("pong", () => {
-      responsive = true;
+      missedPongs = 0;
     });
     const heartbeatTimer = setInterval(() => {
-      if (!responsive) {
+      if (missedPongs >= this.#heartbeatMaxMissed) {
         webSocket.terminate();
         return;
       }
-      responsive = false;
+      missedPongs++;
       webSocket.ping();
     }, this.#heartbeatIntervalMs);
     heartbeatTimer.unref();
@@ -564,7 +578,7 @@ export class RemoteWebSocketServer {
         webSocket.close(1003, "Text messages only");
         return;
       }
-      connection.receiveText(rawDataToString(data));
+      if (connection.receiveText(rawDataToString(data))) missedPongs = 0;
     });
     webSocket.once("close", () => {
       clearInterval(heartbeatTimer);

@@ -36,6 +36,10 @@ function harness(fetch, search = "") {
     },
     state: {
       generation: 0,
+      hasAuthenticatedOnce: false,
+      connecting: false,
+      lastSessionRefreshAt: Date.now(),
+      lastSocketActivityAt: Date.now(),
       reconnectTimer: null,
       reconnectAllowed: true,
       authenticated: false,
@@ -62,6 +66,7 @@ function harness(fetch, search = "") {
     handleSocketMessage() {},
     renderSessionMetrics() {},
     hideThinking() {},
+    clearSessionResumeTimer() {},
     updateControls() {},
     showNotice() {},
     clearNotice: (key) => clearedNotices.push(key),
@@ -69,6 +74,7 @@ function harness(fetch, search = "") {
       listeners = {};
       readyState = 1;
       static OPEN = 1;
+      static CLOSING = 2;
       constructor(url) {
         this.url = url;
         sockets.push(this);
@@ -135,4 +141,70 @@ test("successful login returns only to a same-origin viewer", async () => {
       target.startsWith("/view?"),
     );
   }
+});
+
+test("authenticated reconnect skips HTTP authentication until six-hour renewal is due", async () => {
+  const calls = [];
+  const h = harness(async (url) => { calls.push(url); return new Response("{}"); });
+  h.context.state.hasAuthenticatedOnce = true;
+  await h.context.connect();
+  assert.equal(calls.length, 0);
+  await h.sockets[0].listeners.open();
+  assert.equal(calls.length, 0);
+  h.context.state.lastSessionRefreshAt = Date.now() - 6 * 60 * 60_000;
+  await h.context.refreshSession(h.context.state.generation);
+  assert.deepEqual(calls, ["/auth/session"]);
+});
+
+test("a socket rejected before open checks for an expired login and stops retrying", async () => {
+  const h = harness(async () => new Response(null, { status: 401 }));
+  h.context.state.hasAuthenticatedOnce = true;
+  await h.context.connect();
+  await h.sockets[0].listeners.close();
+  assert.equal(h.context.state.reconnectAllowed, false);
+  assert.equal(h.context.state.hasAuthenticatedOnce, false);
+  assert.deepEqual(h.actions, [["login"]]);
+});
+
+test("a late renewal 401 cannot log out a newer connection", async () => {
+  let finish;
+  const h = harness(() => new Promise((resolve) => { finish = resolve; }));
+  h.context.state.lastSessionRefreshAt = 0;
+  const pending = h.context.refreshSession(0);
+  h.context.state.generation++;
+  finish(new Response(null, { status: 401 }));
+  await pending;
+  assert.equal(h.context.state.reconnectAllowed, true);
+  assert.deepEqual(h.actions, []);
+});
+
+test("foreground probes are deduplicated and a failed probe rebuilds the socket", async () => {
+  const h = harness(async () => new Response("{}"));
+  await h.context.connect();
+  await h.sockets[0].listeners.open();
+  h.context.elements.appView.hidden = false;
+  h.context.state.lastSocketActivityAt = Date.now() - 5000;
+  let fail;
+  let probes = 0;
+  h.context.request = (type, _fields, timeout) => {
+    assert.equal(type, "connection.ping");
+    assert.equal(timeout, 4000);
+    probes++;
+    return new Promise((_resolve, reject) => { fail = reject; });
+  };
+  const pending = h.context.recoverForegroundConnection();
+  await h.context.recoverForegroundConnection();
+  assert.equal(probes, 1);
+  fail(new Error("timeout"));
+  await pending;
+  assert.equal(h.sockets.length, 2);
+});
+
+test("foreground recovery starts immediately and reuses a connection already in progress", async () => {
+  const h = harness(async () => new Response("{}"));
+  h.context.state.hasAuthenticatedOnce = true;
+  h.context.elements.appView.hidden = false;
+  await h.context.recoverForegroundConnection();
+  await h.context.recoverForegroundConnection();
+  assert.equal(h.sockets.length, 1);
 });

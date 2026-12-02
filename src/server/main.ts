@@ -71,6 +71,7 @@ async function serve(
   stop: StopIntent,
   startupTimeoutMs: number,
 ): Promise<"stopped" | "directory_exited"> {
+  const wsCompression = readWsCompression(process.env.CODEX_REMOTE_WS_COMPRESSION);
   const startup = new StartupDeadline(stop, startupTimeoutMs);
   const token = process.env.CODEX_REMOTE_TOKEN;
   if (!token || token.length < 32) {
@@ -136,6 +137,7 @@ async function serve(
     }, TRASH_CLEANUP_INTERVAL_MS);
     cleanupTimer.unref();
     remote = new RemoteWebSocketServer({
+      wsCompression,
       token,
       fileRoots: buildViewableRoots(projects.rootPaths(), [previewRoot]),
       allowedOrigins: readAllowedOrigins(process.env.CODEX_REMOTE_ALLOWED_ORIGINS),
@@ -260,4 +262,13 @@ if (entryPoint && import.meta.url === pathToFileURL(entryPoint).href) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
   });
+}
+
+export function readWsCompression(source: string | undefined): boolean {
+  if (source === undefined) return true;
+  switch (source.trim().toLowerCase()) {
+    case "1": case "true": case "on": return true;
+    case "0": case "false": case "off": return false;
+    default: throw new Error("CODEX_REMOTE_WS_COMPRESSION must be 1/true/on or 0/false/off.");
+  }
 }
