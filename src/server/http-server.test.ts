@@ -148,6 +148,61 @@ test("serves health and requires a cookie before the WebSocket upgrade", async (
   }
 });
 
+test("static pages default to no embedding and accept configured frame ancestors", async (t) => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "codex-frame-policy-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const note = path.join(root, "note.md");
+  await writeFile(note, "# Note");
+  for (const frameAncestors of [undefined, [], ["https://SHELL.example.com:443", "https://shell.example.com", "http://localhost:8080"]]) {
+    const server = new RemoteWebSocketServer({
+      webRoot: WEB_ROOT, token: "test-secret", services: emptyServices(new EmptyTransport()), fileRoots: [root],
+      ...(frameAncestors ? { frameAncestors } : {}),
+    });
+    const address = await server.listen(0);
+    try {
+      const base = `http://${address.host}:${address.port}`;
+      const expected = frameAncestors?.length
+        ? "frame-ancestors https://shell.example.com http://localhost:8080"
+        : "frame-ancestors 'none'";
+      for (const method of ["GET", "HEAD"]) {
+        for (const resource of ["/", "/view", "/app.js"]) {
+          const response = await fetch(`${base}${resource}`, { method });
+          assert.equal(response.status, 200);
+          const directives = response.headers.get("content-security-policy")!.split("; ");
+          assert.ok(directives.includes(expected));
+          assert.ok(directives.includes("script-src 'self'"));
+          assert.ok(directives.includes("object-src 'none'"));
+        }
+      }
+      const cookie = await loginCookie(address);
+      const raw = await fetch(`${base}/raw?${new URLSearchParams({ path: note })}`, { headers: { cookie } });
+      assert.equal(raw.status, 200);
+      assert.equal(raw.headers.get("content-security-policy"), "sandbox; default-src 'none'; style-src 'unsafe-inline'");
+      if (frameAncestors?.length) {
+        const login = await fetch(`${base}/auth/login`, {
+          method: "POST", headers: { origin: "https://shell.example.com", "content-type": "application/json" },
+          body: JSON.stringify({ token: "test-secret" }),
+        });
+        assert.equal(login.status, 403);
+        const socket = new WebSocket(`ws://${address.host}:${address.port}/ws`, {
+          headers: { cookie, origin: "https://shell.example.com" },
+        });
+        await assert.rejects(withTimeout(once(socket, "open"), "frame origin must not authorize WebSocket"), /403/u);
+      }
+    } finally {
+      await server.close();
+    }
+  }
+});
+
+test("RemoteWebSocketServer validates frame ancestors before opening a listener", () => {
+  for (const origin of ["*", "https://*.example.com", "https://%2a.example.com", "https://shell.example.com/path", "https://shell.example.com;", "https://shell.example.com\r\nX-Test: injected"]) {
+    assert.throws(() => new RemoteWebSocketServer({
+      token: "test-secret", services: emptyServices(new EmptyTransport()), frameAncestors: [origin],
+    }), /CODEX_REMOTE_FRAME_ANCESTORS/u);
+  }
+});
+
 test("streams same-origin uploads through the local attachment adapter", async () => {
   const transport = new EmptyTransport();
   const received: Buffer[] = [];

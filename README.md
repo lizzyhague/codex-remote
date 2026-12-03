@@ -163,6 +163,7 @@ restricted permissions and run Codex as a non-root Unix user with clear permissi
 | `CODEX_REMOTE_TOKEN` | Browser sign-in credential, at least 32 characters |
 | `CODEX_REMOTE_PORT` | Loopback listening port; defaults to `3000` when unset; set it explicitly in a real deployment |
 | `CODEX_REMOTE_ALLOWED_ORIGINS` | Extra allowed browser origins, comma separated; usually empty |
+| `CODEX_REMOTE_FRAME_ANCESTORS` | Exact HTTP(S) origins allowed to embed the UI, comma separated; unset or empty forbids embedding. No paths, credentials, wildcards or CSP keywords. Invalid values prevent startup; restart after changing. |
 | `CODEX_REMOTE_PROJECTS_CONFIG` | Project roots config file; defaults to `config/projects.json` |
 | `CODEX_REMOTE_STATE_FILE` | Path of the trash registry |
 | `CODEX_REMOTE_MARKS_FILE` | Path of pinned-session records; defaults to `marks.json` next to the trash file |

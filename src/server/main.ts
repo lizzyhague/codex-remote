@@ -12,6 +12,7 @@ import {
   resolveSettingsStatePath,
 } from "../settings/store.ts";
 import { RemoteWebSocketServer } from "./http-server.ts";
+import { normalizeFrameAncestors } from "./frame-ancestors.ts";
 import {
   type SignalSource,
   StartupAbortedError,
@@ -72,6 +73,7 @@ async function serve(
   startupTimeoutMs: number,
 ): Promise<"stopped" | "directory_exited"> {
   const wsCompression = readWsCompression(process.env.CODEX_REMOTE_WS_COMPRESSION);
+  const frameAncestors = readFrameAncestors(process.env.CODEX_REMOTE_FRAME_ANCESTORS);
   const startup = new StartupDeadline(stop, startupTimeoutMs);
   const token = process.env.CODEX_REMOTE_TOKEN;
   if (!token || token.length < 32) {
@@ -138,6 +140,7 @@ async function serve(
     cleanupTimer.unref();
     remote = new RemoteWebSocketServer({
       wsCompression,
+      frameAncestors,
       token,
       fileRoots: buildViewableRoots(projects.rootPaths(), [previewRoot]),
       allowedOrigins: readAllowedOrigins(process.env.CODEX_REMOTE_ALLOWED_ORIGINS),
@@ -181,6 +184,11 @@ async function serve(
     await appServer?.close();
     workerState.close();
   }
+}
+
+export function readFrameAncestors(source: string | undefined): string[] {
+  if (!source?.trim()) return [];
+  return normalizeFrameAncestors(source.split(",").map((entry) => entry.trim()));
 }
 
 async function cleanExpiredTrash(sessions: CodexSessionService): Promise<void> {

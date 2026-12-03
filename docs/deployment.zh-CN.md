@@ -52,11 +52,17 @@ openssl rand -hex 32
 | `CODEX_REMOTE_TOKEN` | 上面 `openssl` 生成的随机值，至少 32 字符 |
 | `CODEX_REMOTE_PORT` | 未占用的回环端口（不设置时默认 3000） |
 | `CODEX_REMOTE_WS_COMPRESSION` | WebSocket 压缩，默认开启；`1`/`true`/`on` 开启，`0`/`false`/`off` 关闭，无效值阻止启动。 |
+| `CODEX_REMOTE_FRAME_ANCESTORS` | 允许嵌入 Codex Remote 的精确 HTTP(S) 来源，逗号分隔；未设置或为空时禁止嵌入。不接受路径、凭据、通配符或 CSP 关键字。非法值阻止启动。修改后需重启服务。 |
 | `CODEX_REMOTE_PROJECTS_CONFIG` | `config/projects.json` 的绝对路径 |
 | `CODEX_BIN` | `command -v codex` 返回的绝对路径 |
 
 `CODEX_REMOTE_ALLOWED_ORIGINS` 通常留空；只有反向代理不保留 `Host` /
 `X-Forwarded-Host` 时才填完整 Origin。
+
+需要嵌入可信外壳时，在部署本地设置例如 `CODEX_REMOTE_FRAME_ANCESTORS=https://shell.example.com:9443`。
+只填写来源，末尾也不带斜杠；多个来源用逗号分隔，分隔处可留空格。主机名和默认端口会规范化，重复来源会去重。
+这项设置仅改变静态页面 CSP 的 `frame-ancestors`；登录、API、WebSocket 的 Origin 校验与 `/raw` 文件沙箱保持原样。
+仅允许自己信任和控制的外壳来源，这些来源上的页面将能嵌入已登录界面。真实部署值不进 Git。
 
 ## 3a. Linux + systemd
 

@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 
 import { TrashStore } from "../sessions/trash-store.ts";
 import { MAX_TIMER_DELAY_MS } from "../workers/manager.ts";
-import { readOfflineGraceMs, readWsCompression } from "./main.ts";
+import { readFrameAncestors, readOfflineGraceMs, readWsCompression } from "./main.ts";
 
 // Start the child from a source copy: the service publishes and prunes public/.web-assets when it begins
 // listening, and must not touch the repository copy (which is the live service directory when deployed).
@@ -291,6 +291,37 @@ test("an unexpected directory exit without a stop signal is still a failure", as
   assert.match(service.output().stderr, /codex app-server has ended/);
 });
 
+test("main applies frame ancestors from the environment", async () => {
+  const prepared = await prepare("ready");
+  prepared.env.CODEX_REMOTE_FRAME_ANCESTORS = "https://shell.example.com:9443";
+  const service = startService(prepared, { startupTimeoutMs: 10_000, stopSignalGraceMs: 50 });
+  try {
+    await waitForReady(service);
+    const response = await fetch(`http://127.0.0.1:${prepared.env.CODEX_REMOTE_PORT}/`);
+    assert.equal(response.status, 200);
+    assert.ok(response.headers.get("content-security-policy")!.split("; ").includes("frame-ancestors https://shell.example.com:9443"));
+  } finally {
+    service.child.kill("SIGTERM");
+    const { code, leftovers } = await finish(service);
+    assert.equal(code, 0);
+    assert.deepEqual(leftovers, []);
+  }
+});
+
+test("invalid frame ancestors fail before opening state or starting app-server", async () => {
+  const prepared = await prepare("ready");
+  prepared.env.CODEX_REMOTE_FRAME_ANCESTORS = "https://*.example.com";
+  const service = startService(prepared, { startupTimeoutMs: 10_000, stopSignalGraceMs: 50 });
+  const { code, leftovers } = await finish(service, async () => {
+    assert.deepEqual(await fakePids(prepared.root), []);
+    await assert.rejects(readFile(path.join(prepared.root, "state", "codex-remote", "trash.json")), { code: "ENOENT" });
+  });
+  assert.equal(code, 1);
+  assert.match(service.output().stderr, /CODEX_REMOTE_FRAME_ANCESTORS/u);
+  assert.deepEqual(leftovers, []);
+  assert.doesNotMatch(service.output().stdout, /is listening/);
+});
+
 test("the offline grace accepts exactly the range a Node timer can hold", () => {
   assert.equal(readOfflineGraceMs(undefined), undefined);
   assert.equal(readOfflineGraceMs("  "), undefined);
@@ -333,4 +364,27 @@ test("WebSocket compression defaults on and validates explicit boolean values", 
   for (const source of ["1", "true", "on", " TRUE "]) assert.equal(readWsCompression(source), true);
   for (const source of ["0", "false", "off", " OFF "]) assert.equal(readWsCompression(source), false);
   for (const source of ["", "yes", "2"]) assert.throws(() => readWsCompression(source), /CODEX_REMOTE_WS_COMPRESSION/u);
+});
+
+test("frame ancestors default to none and normalize a comma-separated origin list", () => {
+  for (const source of [undefined, "", "   "]) assert.deepEqual(readFrameAncestors(source), []);
+  assert.deepEqual(readFrameAncestors("https://shell.example.com:9443"), ["https://shell.example.com:9443"]);
+  assert.deepEqual(readFrameAncestors("https://SHELL.example.com:443, http://localhost:8080,https://shell.example.com"), [
+    "https://shell.example.com", "http://localhost:8080",
+  ]);
+  assert.deepEqual(readFrameAncestors("https://[::1]:9443"), ["https://[::1]:9443"]);
+});
+
+test("frame ancestors reject broad sources, non-origins and policy injection", () => {
+  for (const source of [
+    "*", "https://*.example.com", "https://%2a.example.com", "'self'", "'none'", "https:",
+    "ftp://example.com", "//example.com", "null", "data:text/html,hello", "https://",
+    "https://shell.example.com/", "https://shell.example.com/path", "https://shell.example.com?x=1",
+    "https://shell.example.com#part", "https://user:pass@shell.example.com", "https://@shell.example.com",
+    "https://shell.example.com;script-src https://evil.example.com", "https://shell.example.com;",
+    "https://shell.example.com https://other.example.com", "https://shell.exa\nmple.com",
+    "https://shell.example.com\u0000", "https://shell.example.com\u001b",
+    "https://shell.example.com\\path", "https://shell.example.com:99999",
+    "https://shell.example.com,", ",https://shell.example.com", "https://shell.example.com,,https://other.example.com",
+  ]) assert.throws(() => readFrameAncestors(source), /CODEX_REMOTE_FRAME_ANCESTORS/u, source);
 });

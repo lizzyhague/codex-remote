@@ -149,6 +149,7 @@ Codex 运行在权限边界明确的非 root Unix 用户下。
 | `CODEX_REMOTE_TOKEN` | 浏览器登录凭据，至少 32 个字符 |
 | `CODEX_REMOTE_PORT` | 回环监听端口；未设置时默认 `3000`，正式部署建议显式设置 |
 | `CODEX_REMOTE_ALLOWED_ORIGINS` | 额外允许的浏览器 Origin，逗号分隔；通常留空 |
+| `CODEX_REMOTE_FRAME_ANCESTORS` | 允许嵌入界面的精确 HTTP(S) 来源，逗号分隔；未设置或为空时禁止嵌入。不接受路径、凭据、通配符或 CSP 关键字。非法值阻止启动，修改后需重启。 |
 | `CODEX_REMOTE_PROJECTS_CONFIG` | 项目根目录配置文件，默认 `config/projects.json` |
 | `CODEX_REMOTE_STATE_FILE` | 回收站登记文件路径 |
 | `CODEX_REMOTE_MARKS_FILE` | 钉住会话记录路径；未设置时为回收站文件同目录下的 `marks.json` |
