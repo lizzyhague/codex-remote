@@ -1,4 +1,7 @@
+import { constants } from "node:fs";
+import { access, stat } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 import { DirectoryAppServer } from "../app-server/directory-server.ts";
@@ -40,16 +43,18 @@ export type MainOptions = {
   signals?: SignalSource;
   startupTimeoutMs?: number;
   stopSignalGraceMs?: number;
+  /** Tests can retry immediately without waiting a second between executable checks. */
+  cliCheckWait?: () => Promise<void>;
 };
 
-/** Run the service and return its exit code: 0 for planned stops, 1 for startup failure or unexpected directory-process exit. */
+/** Run the service and return its exit code: 0 for a planned stop or an unavailable CLI, 1 for other startup failures or an unexpected directory-process exit. */
 export async function main(options: MainOptions = {}): Promise<number> {
   // Establish stop intent first so signals received during startup can interrupt it and count as planned stops.
   const stop = new StopIntent(options.signals);
   const grace = options.stopSignalGraceMs ?? STOP_SIGNAL_GRACE_MS;
   try {
-    const outcome = await serve(stop, options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS);
-    if (outcome === "stopped") return 0;
+    const outcome = await serve(stop, options);
+    if (outcome === "stopped" || outcome === "cli_unavailable") return 0;
     if (stop.stopRequested || await stop.arrivesWithin(grace)) return 0;
     console.error("codex app-server has ended; Codex Remote exits too so it can be restarted.");
     return 1;
@@ -70,11 +75,10 @@ export async function main(options: MainOptions = {}): Promise<number> {
 
 async function serve(
   stop: StopIntent,
-  startupTimeoutMs: number,
-): Promise<"stopped" | "directory_exited"> {
+  options: MainOptions,
+): Promise<"stopped" | "directory_exited" | "cli_unavailable"> {
   const wsCompression = readWsCompression(process.env.CODEX_REMOTE_WS_COMPRESSION);
   const frameAncestors = readFrameAncestors(process.env.CODEX_REMOTE_FRAME_ANCESTORS);
-  const startup = new StartupDeadline(stop, startupTimeoutMs);
   const token = process.env.CODEX_REMOTE_TOKEN;
   if (!token || token.length < 32) {
     throw new Error("Set CODEX_REMOTE_TOKEN to at least 32 characters.");
@@ -82,10 +86,9 @@ async function serve(
   const port = readPort(process.env.CODEX_REMOTE_PORT ?? "3000");
   const configPath = process.env.CODEX_REMOTE_PROJECTS_CONFIG ??
     path.resolve("config/projects.json");
-  const trash = await TrashStore.open(resolveTrashStatePath());
-  const marks = await MarkStore.open(resolveMarkStatePath());
-  const settings = await ApplicationSettingsStore.open(resolveSettingsStatePath());
-  const workerState = await WorkerStateStore.open(resolveWorkerStatePath());
+  const codexBinary = process.env.CODEX_BIN?.trim() || "codex";
+  const startup = new StartupDeadline(stop, options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS);
+  let workerState: WorkerStateStore | null = null;
   let appServer: DirectoryAppServer | null = null;
   let remote: RemoteWebSocketServer | null = null;
   let workers: SessionWorkerManager | null = null;
@@ -94,13 +97,22 @@ async function serve(
   let startupCleanup: Promise<unknown> | null = null;
 
   try {
+    const available = await startup.guard(checkCodexBinary(codexBinary, {
+      wait: () => startup.guard((options.cliCheckWait ?? (() => delay(1_000)))()),
+    }));
+    startup.check();
+    if (!available) return "cli_unavailable";
+    const trash = await TrashStore.open(resolveTrashStatePath());
+    const marks = await MarkStore.open(resolveMarkStatePath());
+    const settings = await ApplicationSettingsStore.open(resolveSettingsStatePath());
+    workerState = await WorkerStateStore.open(resolveWorkerStatePath());
     const attachmentIndex = await AttachmentDisplayIndex.open(resolveWorkerStateDirectory());
     const uploads = new SharedUploadClient(resolveSharedUploadSocket());
     const projects = await ProjectCatalog.fromConfigFile(configPath);
     const previewRoot = await ensurePreviewRoot();
     startup.check();
 
-    appServer = new DirectoryAppServer({ workingDirectory: process.cwd() });
+    appServer = new DirectoryAppServer({ workingDirectory: process.cwd(), codexBinary });
     await startup.guard(appServer.initialize(codexRemoteInitializeParams()));
     const locks = new ProjectTaskLocks();
     workers = new SessionWorkerManager({
@@ -112,7 +124,7 @@ async function serve(
       uploads,
       attachmentIndex,
       workingDirectory: process.cwd(),
-      ...(process.env.CODEX_BIN ? { codexBinary: process.env.CODEX_BIN } : {}),
+      codexBinary,
       ...optionalNumber(
         "maxWorkers",
         readPositiveInteger(process.env.CODEX_REMOTE_MAX_WORKERS),
@@ -182,8 +194,52 @@ async function serve(
     }
     await workers?.close();
     await appServer?.close();
-    workerState.close();
+    workerState?.close();
   }
+}
+
+/** Check the same path or PATH command used by both directory and worker processes. */
+export async function checkCodexBinary(
+  binary: string,
+  options: { searchPath?: string; wait?: () => Promise<void>; warn?: (message: string) => void } = {},
+): Promise<boolean> {
+  const warn = options.warn ?? console.warn;
+  const wait = options.wait ?? (() => delay(1_000));
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      if (binary.includes("/") || binary.includes("\\")) {
+        await assertExecutableFile(binary);
+      } else {
+        let failure = "command not found in PATH";
+        let found = false;
+        for (const directory of (options.searchPath ?? process.env.PATH ?? "").split(path.delimiter)) {
+          const candidate = path.resolve(directory || ".", binary);
+          try {
+            await assertExecutableFile(candidate);
+            found = true;
+            break;
+          } catch (error) {
+            if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+              failure = error instanceof Error ? error.message : String(error);
+            }
+          }
+        }
+        if (!found) throw new Error(`No executable ${JSON.stringify(binary)} found in PATH: ${failure}`);
+      }
+      return true;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      warn(`Codex CLI check ${attempt}/3 failed (CODEX_BIN=${JSON.stringify(binary)}): ${reason}`);
+    }
+    if (attempt < 3) await wait();
+  }
+  warn(`Codex CLI is unavailable (CODEX_BIN=${JSON.stringify(binary)}); stopping with exit code 0 to avoid repeated restarts. Install it or correct CODEX_BIN/PATH, then restart the service.`);
+  return false;
+}
+
+async function assertExecutableFile(file: string): Promise<void> {
+  if (!(await stat(file)).isFile()) throw new Error(`Not a regular file: ${file}`);
+  await access(file, constants.X_OK);
 }
 
 export function readFrameAncestors(source: string | undefined): string[] {

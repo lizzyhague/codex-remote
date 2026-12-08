@@ -59,6 +59,8 @@ Edit `deploy/codex-remote.env` and fill in at least:
 | `CODEX_REMOTE_PROJECTS_CONFIG` | Absolute path of `config/projects.json` |
 | `CODEX_BIN` | The absolute path returned by `command -v codex` |
 
+At startup, Codex Remote checks `CODEX_BIN` (or searches `PATH` for `codex` when unset). If it is missing, not a regular file, or not executable, the service retries three times, one second apart, logs the target and reason to stderr, then stops with exit code `0` to avoid repeated restarts under the supplied process-manager policies. Install Codex or correct `CODEX_BIN`/`PATH`, then restart the service. Invalid configuration and an unexpected app-server exit after startup still use exit code `1`.
+
 `CODEX_REMOTE_ALLOWED_ORIGINS` is usually left empty; fill in full origins only when the reverse proxy does not
 preserve `Host` / `X-Forwarded-Host`.
 

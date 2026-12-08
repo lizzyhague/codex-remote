@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { once } from "node:events";
-import { chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { EventEmitter, once } from "node:events";
+import { chmod, cp, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 
 import { TrashStore } from "../sessions/trash-store.ts";
 import { MAX_TIMER_DELAY_MS } from "../workers/manager.ts";
-import { readFrameAncestors, readOfflineGraceMs, readWsCompression } from "./main.ts";
+import { checkCodexBinary, main, readFrameAncestors, readOfflineGraceMs, readWsCompression } from "./main.ts";
 
 // Start the child from a source copy: the service publishes and prunes public/.web-assets when it begins
 // listening, and must not touch the repository copy (which is the live service directory when deployed).
@@ -106,7 +106,7 @@ function startService(
   options: { startupTimeoutMs: number; stopSignalGraceMs: number },
 ): Service {
   const source = `import { main } from ${JSON.stringify(MAIN_URL)};\n` +
-    `const code = await main(${JSON.stringify(options)});\n` +
+    `const code = await main({ ...${JSON.stringify(options)}, cliCheckWait: async () => {} });\n` +
     `if (typeof code === "number") process.exitCode = code;\n`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", source], {
     cwd: prepared.root,
@@ -181,6 +181,119 @@ async function finish(
     await rm(service.root, { recursive: true, force: true });
   }
 }
+
+test("executable checks retry missing, non-executable and directory paths with diagnostic logs", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "codex-cli-check-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const nonExecutable = path.join(root, "not-executable");
+  await writeFile(nonExecutable, "data", { mode: 0o600 });
+  for (const [binary, reason] of [
+    [path.join(root, "missing"), /ENOENT/u],
+    [nonExecutable, /EACCES/u],
+    [root, /Not a regular file/u],
+  ] as const) {
+    const warnings: string[] = [];
+    let waits = 0;
+    assert.equal(await checkCodexBinary(binary, {
+      wait: async () => { waits++; }, warn: (message) => warnings.push(message),
+    }), false);
+    assert.equal(waits, 2);
+    assert.equal(warnings.length, 4);
+    for (let index = 0; index < 3; index++) {
+      assert.ok(warnings[index]!.includes(`${index + 1}/3`));
+      assert.ok(warnings[index]!.includes(binary));
+      assert.match(warnings[index]!, reason);
+    }
+    assert.match(warnings[3]!, /exit code 0.*repeated restarts/u);
+  }
+});
+
+test("command lookup searches PATH in order and skips unusable candidates", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "codex-cli-path-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const blocked = path.join(root, "blocked");
+  const ready = path.join(root, "ready");
+  await mkdir(blocked);
+  await mkdir(ready);
+  await writeFile(path.join(blocked, "codex"), "data", { mode: 0o600 });
+  await writeFile(path.join(ready, "codex"), "#!/bin/sh\n", { mode: 0o700 });
+  const warnings: string[] = [];
+  assert.equal(await checkCodexBinary("codex", {
+    searchPath: [path.join(root, "missing"), blocked, ready].join(path.delimiter),
+    wait: async () => { assert.fail("An available command does not need retries"); },
+    warn: (message) => warnings.push(message),
+  }), true);
+  assert.deepEqual(warnings, []);
+});
+
+test("a CLI restored during the retry window is accepted", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "codex-cli-restore-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const binary = path.join(root, "codex");
+  let waits = 0;
+  assert.equal(await checkCodexBinary(binary, {
+    wait: async () => { waits++; await writeFile(binary, "#!/bin/sh\n", { mode: 0o700 }); },
+    warn: () => {},
+  }), true);
+  assert.equal(waits, 1);
+});
+
+for (const kind of ["missing", "non-executable", "directory", "PATH"] as const) {
+  test(`an unavailable Codex CLI (${kind}) exits 0 before opening state or listening`, async () => {
+    const prepared = await prepare("ready");
+    let expected: RegExp;
+    if (kind === "PATH") {
+      delete prepared.env.CODEX_BIN;
+      prepared.env.PATH = path.join(prepared.root, "empty-path");
+      expected = /not found in PATH/u;
+    } else if (kind === "directory") {
+      prepared.env.CODEX_BIN = prepared.root;
+      expected = /Not a regular file/u;
+    } else {
+      prepared.env.CODEX_BIN = path.join(prepared.root, "unavailable-codex");
+      if (kind === "non-executable") await writeFile(prepared.env.CODEX_BIN, "data", { mode: 0o600 });
+      expected = kind === "missing" ? /ENOENT/u : /EACCES/u;
+    }
+    const service = startService(prepared, { startupTimeoutMs: 10_000, stopSignalGraceMs: 50 });
+    const { code, leftovers } = await finish(service, async () => {
+      assert.deepEqual(await fakePids(prepared.root), []);
+      await assert.rejects(lstat(path.join(prepared.root, "state")), { code: "ENOENT" });
+    });
+    assert.equal(code, 0);
+    assert.deepEqual(leftovers, []);
+    assert.equal((service.output().stderr.match(/Codex CLI check/gu) ?? []).length, 3);
+    assert.match(service.output().stderr, expected);
+    assert.ok(service.output().stderr.includes(prepared.env.CODEX_BIN ?? 'CODEX_BIN="codex"'));
+    assert.match(service.output().stderr, /exit code 0.*repeated restarts/u);
+    assert.doesNotMatch(service.output().stdout, /is listening/u);
+  });
+}
+
+test("a stop signal during executable retries cancels startup and removes its signal handlers", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "codex-cli-stop-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const saved = { ...process.env };
+  t.after(() => { process.env = saved; });
+  process.env.CODEX_REMOTE_TOKEN = "t".repeat(40);
+  delete process.env.CODEX_REMOTE_WS_COMPRESSION;
+  delete process.env.CODEX_REMOTE_FRAME_ANCESTORS;
+  delete process.env.CODEX_REMOTE_PORT;
+  process.env.CODEX_BIN = path.join(root, "missing-codex");
+  const signals = new EventEmitter();
+  let waits = 0;
+  const code = await main({
+    signals, startupTimeoutMs: 10_000, stopSignalGraceMs: 0,
+    cliCheckWait: () => {
+      waits++;
+      signals.emit("SIGTERM");
+      return new Promise(() => {});
+    },
+  });
+  assert.equal(code, 0);
+  assert.equal(waits, 1);
+  assert.equal(signals.listenerCount("SIGINT"), 0);
+  assert.equal(signals.listenerCount("SIGTERM"), 0);
+});
 
 test("an initialize that never answers ends startup with a failure", async () => {
   const service = startService(await prepare("hang"), {

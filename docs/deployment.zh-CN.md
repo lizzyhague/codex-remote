@@ -56,6 +56,8 @@ openssl rand -hex 32
 | `CODEX_REMOTE_PROJECTS_CONFIG` | `config/projects.json` 的绝对路径 |
 | `CODEX_BIN` | `command -v codex` 返回的绝对路径 |
 
+启动时检查 `CODEX_BIN`，未配置时在 `PATH` 中查找 `codex`。文件不存在、不是普通文件或不可执行时，最多检查三次，间隔一秒；每次向标准错误输出写明目标和原因，最终以退出码 `0` 停止，避免在所提供的进程管理器重启策略下反复重启。安装 Codex 或修正 `CODEX_BIN`／`PATH` 后，重启服务即可恢复。配置错误、启动后 app-server 意外退出仍使用退出码 `1`。
+
 `CODEX_REMOTE_ALLOWED_ORIGINS` 通常留空；只有反向代理不保留 `Host` /
 `X-Forwarded-Host` 时才填完整 Origin。
 
