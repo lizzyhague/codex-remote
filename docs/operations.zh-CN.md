@@ -89,6 +89,12 @@ journalctl -u codex-remote.service -f
 
 macOS：看运行用户日志目录下的 `codex-remote.log` 和 `codex-remote.error.log`。
 
+打开状态目录和启动目录 App Server 之前，服务会检查 `CODEX_BIN`；未配置时在 `PATH` 中查找
+`codex`。文件不存在、不是普通文件或不可执行时，最多检查三次，间隔一秒；向标准错误输出
+写明目标和原因，最终以退出码 `0` 停止，避免在所提供的进程管理器重启策略下反复重启。
+安装 Codex 或修正 `CODEX_BIN`／`PATH` 后，重启服务即可恢复。配置错误等其他启动失败仍以
+失败码退出，除非期间收到了停止信号。
+
 目录 App Server 结束时网页后端会主动退出，由 `Restart=on-failure` 拉起。启动阶段（目录
 App Server 初始化和启动时的回收站清理）两分钟内没能开始监听，也会以失败退出，日志里是
 “Startup was not ready after 120 seconds”，未完成的永久删除留到下次启动续做。启动期间或运行中收到

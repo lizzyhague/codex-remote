@@ -96,6 +96,13 @@ journalctl -u codex-remote.service -f
 
 macOS: see `codex-remote.log` and `codex-remote.error.log` in the runtime user's log directory.
 
+Before opening state or starting the directory App Server, the service checks `CODEX_BIN` (or searches `PATH`
+for `codex` when unset). If the executable is missing, not a regular file, or not executable, it checks up to
+three times, one second apart, logs the target and reason to stderr, then stops with exit code `0` to avoid
+repeated restarts under the supplied process-manager policies. Install Codex or correct `CODEX_BIN`/`PATH`,
+then restart the service. Other startup errors, including invalid configuration, still exit with a failure
+unless a stop signal arrives.
+
 When the directory App Server ends, the web backend exits on its own and is brought back by
 `Restart=on-failure`. If start-up (initializing the directory App Server and the trash cleanup at start) does not
 begin listening within two minutes, it also exits with a failure, logging "Startup was not ready after 120
