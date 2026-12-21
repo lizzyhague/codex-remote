@@ -191,6 +191,29 @@ const composerPickers = {
   permission: { button: elements.permissionPickerButton, label: elements.permissionPickerLabel },
 };
 
+// Keep menus above the controls, independent of attachment rows and the on-screen keyboard.
+const composerActions = elements.composer.querySelector(".composer-actions");
+const conversationShell = elements.composer.closest(".conversation-shell");
+function syncComposerMenuLayout() {
+  const viewport = window.visualViewport;
+  const viewportTop = viewport?.offsetTop ?? 0;
+  const viewportHeight = viewport?.height ?? window.innerHeight;
+  elements.composer.style.setProperty("--composer-viewport-height", `${viewportHeight}px`);
+  if (!elements.composer.getClientRects().length) return;
+  const top = Math.max(viewportTop, conversationShell.getBoundingClientRect().top);
+  const anchor = Math.min(composerActions.getBoundingClientRect().top - 6, viewportTop + viewportHeight - 8);
+  elements.composer.style.setProperty("--composer-menu-bottom", `${elements.composer.getBoundingClientRect().bottom - anchor}px`);
+  elements.composer.style.setProperty("--composer-menu-max-height", `${Math.max(0, anchor - top - 8)}px`);
+}
+const composerLayoutObserver = new ResizeObserver(syncComposerMenuLayout);
+composerLayoutObserver.observe(elements.composer);
+composerLayoutObserver.observe(composerActions);
+composerLayoutObserver.observe(conversationShell);
+window.addEventListener("resize", syncComposerMenuLayout);
+window.visualViewport?.addEventListener("resize", syncComposerMenuLayout);
+window.visualViewport?.addEventListener("scroll", syncComposerMenuLayout);
+syncComposerMenuLayout();
+
 const state = {
   socket: null,
   generation: 0,

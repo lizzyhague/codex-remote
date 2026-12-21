@@ -1701,7 +1701,7 @@ button.icon-button svg {
 .composer textarea {
   display: block;
   width: 100%;
-  max-height: 34dvh;
+  max-height: min(34dvh, calc(var(--composer-viewport-height, 100dvh) * 0.34));
   resize: none;
   overflow-y: auto;
   padding: 0.8rem 0.9rem 0.35rem;
@@ -1718,6 +1718,9 @@ button.icon-button svg {
   flex-wrap: wrap;
   gap: 0.45rem;
   margin-bottom: 0.55rem;
+  max-height: min(10rem, calc(var(--composer-viewport-height, 100dvh) * 0.24));
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .attachment-item {
@@ -2053,9 +2056,10 @@ button:focus-visible {
   z-index: 20;
   left: calc(1rem + var(--scrollbar-width, 0px));
   right: calc(1rem + var(--scrollbar-width, 0px));
-  bottom: calc(100% - 0.35rem);
-  max-height: min(52dvh, 430px);
+  bottom: var(--composer-menu-bottom, calc(100% - 0.35rem));
+  max-height: min(52dvh, 430px, var(--composer-menu-max-height, 430px));
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0.4rem;
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -2159,7 +2163,7 @@ button:focus-visible {
 
 @media (max-width: 640px) {
   .slash-menu {
-    max-height: 46dvh;
+    max-height: min(46dvh, var(--composer-menu-max-height, 430px));
   }
 }
 
@@ -2260,9 +2264,10 @@ button:focus-visible {
   z-index: 21;
   left: calc(1rem + var(--scrollbar-width, 0px));
   right: calc(1rem + var(--scrollbar-width, 0px));
-  bottom: calc(100% - 0.35rem);
-  max-height: min(52dvh, 430px);
+  bottom: var(--composer-menu-bottom, calc(100% - 0.35rem));
+  max-height: min(52dvh, 430px, var(--composer-menu-max-height, 430px));
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0.4rem;
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -2369,7 +2374,7 @@ button:focus-visible {
 #rename-status { color: var(--danger); font-size: 0.85rem; }
 .rename-actions { display: flex; justify-content: flex-end; gap: 0.6rem; }
 @media (max-width: 640px) {
-  .composer-picker-menu { max-height: 46dvh; }
+  .composer-picker-menu { max-height: min(46dvh, var(--composer-menu-max-height, 430px)); }
 }
 
 /* Show pull-to-refresh only during the gesture; the page implements it to avoid duplicate native triggers. */
