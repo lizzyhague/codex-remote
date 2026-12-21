@@ -1772,6 +1772,8 @@ window.addEventListener("resize", syncSidebarState);
 
 function renderHistory(tasks, hasOlder) {
   clearTimeline();
+  elements.loadOlderButton.disabled = false;
+  elements.loadOlderButton.textContent = t("timeline.loadOlder");
   const rewind = rewindDraftFromLatestTask(tasks);
   state.rewindTargetTurnId = rewind.targetTurnId;
   state.rewindText = rewind.text;
@@ -1804,6 +1806,27 @@ function renderTasks(tasks) {
   return rendered;
 }
 
+function preserveHistoryPosition(change) {
+  const timeline = elements.timeline;
+  const bounds = timeline.getBoundingClientRect();
+  const scrollTop = timeline.scrollTop;
+  const anchor = [...timeline.children].find((node) => {
+    if (node === elements.historyLoader) return false;
+    const rect = node.getBoundingClientRect();
+    return rect.height > 0 && rect.bottom > bounds.top && rect.top < bounds.bottom;
+  });
+  const offset = anchor ? anchor.getBoundingClientRect().top - bounds.top : 0;
+  try {
+    change();
+  } finally {
+    // Measure the remaining displacement after any browser scroll anchoring.
+    const top = anchor?.parentElement === timeline
+      ? timeline.scrollTop + anchor.getBoundingClientRect().top - timeline.getBoundingClientRect().top - offset
+      : scrollTop;
+    timeline.scrollTo({ top, behavior: "instant" });
+  }
+}
+
 async function loadOlderHistory() {
   if (!state.projectId || !state.sessionId || !state.authenticated ||
       elements.loadOlderButton.disabled) return;
@@ -1812,30 +1835,35 @@ async function loadOlderHistory() {
   if (state.navigationBusy) return;
   const projectId = state.projectId;
   const sessionId = state.sessionId;
-  const oldHeight = elements.timeline.scrollHeight;
-  const oldTop = elements.timeline.scrollTop;
-  const existingNodes = new Set(elements.timeline.children);
-  elements.loadOlderButton.disabled = true;
-  elements.loadOlderButton.textContent = t("timeline.loadingOlder");
+  const generation = state.openGeneration;
+  const valid = () => projectId === state.projectId && sessionId === state.sessionId && generation === state.openGeneration;
+  preserveHistoryPosition(() => {
+    elements.loadOlderButton.disabled = true;
+    elements.loadOlderButton.textContent = t("timeline.loadingOlder");
+  });
 
   try {
     const data = await request("history.older", { projectId, sessionId });
-    if (projectId !== state.projectId || sessionId !== state.sessionId) return;
-    renderTasks(Array.isArray(data?.tasks) ? data.tasks : []);
-    const addedNodes = [...elements.timeline.children]
-      .filter((node) => !existingNodes.has(node));
-    let anchor = elements.historyLoader;
-    for (const node of addedNodes) {
-      anchor.after(node);
-      anchor = node;
-    }
-    elements.historyLoader.hidden = data?.hasOlder !== true;
-    elements.timeline.scrollTop = oldTop + (elements.timeline.scrollHeight - oldHeight);
+    if (!valid()) return;
+    preserveHistoryPosition(() => {
+      const existingNodes = new Set(elements.timeline.children);
+      renderTasks(Array.isArray(data?.tasks) ? data.tasks : []);
+      const addedNodes = [...elements.timeline.children]
+        .filter((node) => !existingNodes.has(node));
+      let anchor = elements.historyLoader;
+      for (const node of addedNodes) {
+        anchor.after(node);
+        anchor = node;
+      }
+      elements.historyLoader.hidden = data?.hasOlder !== true;
+    });
   } catch (error) {
-    showNotice(errorMessage(error), TEMPORARY_ERROR);
+    if (valid()) showNotice(errorMessage(error), TEMPORARY_ERROR);
   } finally {
-    elements.loadOlderButton.disabled = false;
-    elements.loadOlderButton.textContent = t("timeline.loadOlder");
+    if (valid()) preserveHistoryPosition(() => {
+      elements.loadOlderButton.disabled = false;
+      elements.loadOlderButton.textContent = t("timeline.loadOlder");
+    });
   }
 }
 

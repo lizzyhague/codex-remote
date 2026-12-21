@@ -11,7 +11,7 @@ function section(start, end) {
 
 const OPEN_INTENT = section("function beginOpenIntent(", "async function startSession(");
 const RESUME = section("async function resumeSession(sessionId)", "function applyOpenedSession(");
-const LOAD_OLDER = section("async function loadOlderHistory()", "async function sendMessage()");
+const LOAD_OLDER = section("function preserveHistoryPosition(", "async function sendMessage()");
 const LOADING_LABEL = section("function showSessionLoading(", "function hideEmpty(");
 const LOADING_EVENTS = section(
   "function handleLoadingSessionEvent(",
@@ -261,7 +261,11 @@ function loadOlderContext(navigationBusy) {
     elements: {
       loadOlderButton: { disabled: false, textContent: "加载更早" },
       historyLoader: { hidden: true, after() {} },
-      timeline: { scrollHeight: 100, scrollTop: 0, children: [] },
+      timeline: {
+        scrollHeight: 100, scrollTop: 0, children: [],
+        getBoundingClientRect: () => ({ top: 0, bottom: 100 }),
+        scrollTo({ top }) { this.scrollTop = top; },
+      },
     },
     request: async (type, payload) => {
       requests.push({ type, payload });
