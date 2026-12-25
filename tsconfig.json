@@ -15,6 +15,9 @@
   },
   "include": [
     "src/approvals/**/*.ts",
+    "src/attachments/**/*.ts",
+    "src/deliveries/**/*.ts",
+    "src/security/**/*.ts",
     "src/app-server/**/*.ts",
     "src/commands/**/*.ts",
     "src/maintenance/**/*.ts",

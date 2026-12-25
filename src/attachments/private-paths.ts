@@ -1,3 +1,4 @@
+import { isDeliveryResultsBlock } from "../deliveries/message.ts";
 import { isObject } from "../shared/json.ts";
 
 export const PRIVATE_ATTACHMENT_PATHS_START = "[AI_REMOTE_PRIVATE_ATTACHMENT_PATHS_V1]";
@@ -77,7 +78,7 @@ export function messageAttachmentOf(record: {
  * Splits a user message into visible text and attachment records appended by Remote.
  *
  * The first text block sent by Remote is always the user's text plus display lines. The path block and
- * legacy attachment contents are separate later blocks. Therefore, only a block after the first one that
+ * delivery feedback and legacy attachment contents are separate later blocks. Therefore, only a block after the first one that
  * consists entirely of a path block is treated as an attachment source; all markers in user text are
  * preserved verbatim. Display lines are removed from the end of the text only when they exactly match
  * these records, including filenames that contain newlines.
@@ -96,7 +97,7 @@ export function splitUserMessageContent(
         attachments.push(...records);
         continue;
       }
-      if (isLegacyPrivateAttachmentContent(part)) continue;
+      if (isLegacyPrivateAttachmentContent(part) || isDeliveryResultsBlock(part)) continue;
     }
     seenText = true;
     visible.push(part);

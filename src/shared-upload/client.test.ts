@@ -1,7 +1,8 @@
+import { prepareDeliveries } from "../deliveries/prepare.ts";
 import { localText } from "../shared/local-text.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import {
   createServer,
   request as httpRequest,
@@ -407,4 +408,183 @@ test("lease renewals must answer for the requested lease", async (t) => {
     await client.renewLease("lease-1", "task-1").catch((error: unknown) => error),
     "invalid_response",
   );
+});
+
+test("uploads async iterable bytes with protocol validation and retrieves their content as a stream", async (t) => {
+  const bytes = Buffer.alloc(200_000, 42);
+  const service = await fakeService(t, (request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      if (request.url === "/v1/uploads") {
+        assert.equal(request.headers["x-upload-ticket"], "ticket");
+        assert.equal(request.headers["content-length"], String(bytes.length));
+        assert.deepEqual(Buffer.concat(chunks), bytes);
+        sendJson(response, 201, { attachment: attachment("stream", { size: bytes.length, path: "/private/storage" }) });
+      } else {
+        assert.equal(request.url, "/v1/attachments/stream/content");
+        assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()), BINDING);
+        response.writeHead(200, { "content-length": bytes.length });
+        response.end(bytes);
+      }
+    });
+  });
+  const client = service.client();
+  const result = await client.uploadStream("ticket", bytes.length, (async function* () {
+    yield bytes.subarray(0, 100_000); yield bytes.subarray(100_000);
+  })());
+  assert.equal(result.id, "stream");
+  assert.equal(Object.hasOwn(result, "path"), false);
+  const content = await client.getContent(BINDING, "stream");
+  const chunks: Buffer[] = [];
+  for await (const chunk of content) chunks.push(Buffer.from(chunk));
+  assert.deepEqual(Buffer.concat(chunks), bytes);
+});
+
+test("an iterable source error is preserved and prevents the upload request completing", async (t) => {
+  const service = await fakeService(t, () => {});
+  const original = new Error("file changed before final chunk");
+  const result = await service.client().uploadStream("ticket", 2048, (async function* () {
+    yield Buffer.alloc(1024);
+    throw original;
+  })()).catch((error: unknown) => error);
+  assert.equal(result, original);
+});
+
+test("cancelling an iterable upload destroys the request and closes the source", async (t) => {
+  const controller = new AbortController();
+  const service = await fakeService(t, (request) => request.once("data", () => controller.abort()));
+  let finalized = false;
+  await assert.rejects(service.client().uploadStream("ticket", 2048, (async function* () {
+    try {
+      yield Buffer.alloc(1024);
+      await new Promise<void>((resolve) => controller.signal.addEventListener("abort", () => resolve(), { once: true }));
+      controller.signal.throwIfAborted();
+      yield Buffer.alloc(1024);
+    } finally { finalized = true; }
+  })(), controller.signal), (error: unknown) => {
+    assertUploadError(error, "upload_cancelled", 400);
+    return true;
+  });
+  await settlesWithin(service.requests[0]!.closed, 1000, "cancelled stream socket");
+  assert.equal(finalized, true);
+});
+
+test("an iterable upload retains idle and total deadlines", async (t) => {
+  for (const trickle of [false, true]) {
+    const service = await fakeService(t, (request, response) => {
+      request.resume();
+      request.on("end", () => {
+        if (!trickle) return;
+        response.writeHead(201);
+        const timer = setInterval(() => response.write(" "), 10);
+        response.once("close", () => clearInterval(timer));
+      });
+    });
+    const client = service.client({ idleTimeoutMs: trickle ? 500 : 100, uploadTimeoutMs: trickle ? 150 : 3000 });
+    const error = await settlesWithin(client.uploadStream("ticket", 5, (async function* () { yield Buffer.from("hello"); })())
+      .catch((error: unknown) => error), 3000, "iterable upload timeout");
+    assertUploadError(error, "upload_service_timeout", 504);
+    await settlesWithin(service.requests[0]!.closed, 1000, "timed-out stream socket");
+  }
+});
+
+test("iterable uploads reject malformed success responses", async (t) => {
+  const service = await fakeService(t, (request, response) => {
+    request.resume();
+    request.on("end", () => sendJson(response, 201, { attachment: attachment("bad", { sha256: "invalid" }) }));
+  });
+  const error = await service.client().uploadStream("ticket", 0, (async function* () {})()).catch((error: unknown) => error);
+  assertUploadError(error, "invalid_response", 502);
+});
+
+test("content retrieval decodes 4xx errors and rejects other non-200 statuses", async (t) => {
+  let status = 404;
+  const service = await fakeService(t, (request, response) => {
+    request.resume();
+    request.on("end", () => sendJson(response, status, { error: { code: "attachment_unavailable", message: "private storage location" } }));
+  });
+  for (const value of [404, 201, 302, 503]) {
+    status = value;
+    const error = await service.client().getContent(BINDING, "missing").catch((error: unknown) => error);
+    const normalized = assertUploadError(error, value === 404 ? "attachment_unavailable" : "invalid_response", value === 404 ? 404 : 502);
+    assert.equal(normalized.message.includes("private storage"), false);
+  }
+});
+
+test("content total timeout stops at headers so a progressing download may last longer", async (t) => {
+  const bytes = Buffer.alloc(30, 42);
+  const service = await fakeService(t, (request, response) => {
+    request.resume();
+    request.on("end", () => {
+      response.writeHead(200, { "content-length": bytes.length });
+      response.flushHeaders();
+      const timer = setTimeout(() => response.end(bytes), 650);
+      response.once("close", () => clearTimeout(timer));
+    });
+  });
+  const response = await service.client({ requestTimeoutMs: 500, idleTimeoutMs: 2000 }).getContent(BINDING, "slow");
+  const chunks: Buffer[] = [];
+  for await (const chunk of response) chunks.push(Buffer.from(chunk));
+  assert.deepEqual(Buffer.concat(chunks), bytes);
+});
+
+test("content requests time out before headers and can be cancelled during the body", async (t) => {
+  const stalled = await fakeService(t, () => {});
+  const error = await stalled.client({ requestTimeoutMs: 100, idleTimeoutMs: 1000 }).getContent(BINDING, "stalled")
+    .catch((error: unknown) => error);
+  assertUploadError(error, "upload_service_timeout", 504);
+  const service = await fakeService(t, (request, response) => {
+    request.resume();
+    request.on("end", () => { response.writeHead(200); response.write("first"); });
+  });
+  const controller = new AbortController();
+  const response = await service.client().getContent(BINDING, "cancel", controller.signal);
+  const consuming = (async () => { for await (const _chunk of response) {} })();
+  controller.abort();
+  await assert.rejects(consuming);
+  await settlesWithin(service.requests[0]!.closed, 1000, "cancelled download socket");
+});
+
+test("pre-aborted iterable uploads preserve the cancellation reason without consuming input", async (t) => {
+  const service = await fakeService(t, () => assert.fail("must not send a request"));
+  const controller = new AbortController();
+  const reason = new SharedUploadError("service_stopping", localText("error.serviceStopping"), 503);
+  controller.abort(reason);
+  let consumed = false;
+  await assert.rejects(service.client().uploadStream("ticket", 1, (async function* () {
+    consumed = true;
+    yield Buffer.from("x");
+  })(), controller.signal), (error: unknown) => error === reason);
+  assert.equal(consumed, false);
+});
+
+test("prepares a real file through the strict ticket and upload protocol", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "codex-delivery-file-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "report.bin");
+  const bytes = Buffer.from([0, 255, 42, 128]);
+  await writeFile(file, bytes);
+  let uploads = 0;
+  const service = await fakeService(t, (request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      if (request.url === "/v1/tickets") {
+        const body = JSON.parse(Buffer.concat(chunks).toString());
+        assert.deepEqual(body, { ...BINDING, originalName: "report.bin", declaredMime: "application/octet-stream", expectedSize: bytes.length });
+        sendJson(response, 201, { ticket: "ticket", expiresAtMs: 1000, attachment: body });
+      } else {
+        uploads++;
+        assert.equal(request.url, "/v1/uploads");
+        assert.deepEqual(Buffer.concat(chunks), bytes);
+        sendJson(response, 201, { attachment: attachment("copy", { size: bytes.length, originalName: "report.bin" }) });
+      }
+    });
+  });
+  const results = await prepareDeliveries({ source: `[Download](/deliver?path=${encodeURIComponent(file)})`,
+    roots: [directory], binding: BINDING, client: service.client(), signal: new AbortController().signal });
+  assert.equal(results[0]?.status, "available");
+  assert.equal(results[0]?.status === "available" && results[0].attachmentId, "copy");
+  assert.equal(uploads, 1);
 });

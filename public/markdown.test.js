@@ -2,7 +2,31 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { localize, t } from "./i18n.test-support.js";
 
-import { parseMarkdown, renderMarkdown, sanitizeHref, tokenizeInline } from "./markdown.js";
+import { deliveryPath, findDeliveryLinks, parseMarkdown, renderMarkdown, sanitizeHref, tokenizeInline } from "./markdown.js";
+
+test("recognizes only local delivery URLs with a path parameter", () => {
+  assert.equal(deliveryPath("/deliver?path=%2Fproject%2F%E4%B8%AD%E6%96%87.txt"), "/project/中文.txt");
+  assert.equal(deliveryPath("/deliver?other=1&path=%2Fa%20b&extra=2"), "/a b");
+  assert.equal(deliveryPath("/deliver?path="), "");
+  for (const href of [null, "/deliver", "/deliver?other=1", "/deliver/?path=/a", "/view?path=/a",
+    "https://example.com/deliver?path=/a", "//example.com/deliver?path=/a", "/deliver/../?path=/a"]) {
+    assert.equal(deliveryPath(href), null);
+  }
+});
+
+test("extracts delivery links through markdown blocks and inline nesting, excluding code and images", () => {
+  const link = (name) => `[${name}](/deliver?path=%2F${name})`;
+  const source = [link("paragraph"), `# ${link("heading")}`, `> ${link("quote")}`,
+    `- ${link("list")}`, `**${link("strong")}** and *${link("emphasis")}*`,
+    `| ${link("header")} | other |\n| --- | --- |\n| ${link("cell")} | text |`,
+    `\`${link("inline-code")}\``, `\`\`\`\n${link("fenced-code")}\n\`\`\``,
+    `![image](/deliver?path=%2Fimage)`, "[ordinary](/view?path=%2Fordinary)",
+  ].join("\n\n");
+  const names = ["paragraph", "heading", "quote", "list", "strong", "emphasis", "header", "cell"];
+  assert.deepEqual(findDeliveryLinks(source), names.map((name) => ({
+    href: `/deliver?path=%2F${name}`, path: `/${name}`,
+  })));
+});
 
 test("parses common chat markdown including tables", () => {
   const blocks = parseMarkdown(`

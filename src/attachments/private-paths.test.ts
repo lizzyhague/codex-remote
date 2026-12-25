@@ -1,3 +1,4 @@
+import { DELIVERY_RESULTS_START, formatDeliveryResultsBlock } from "../deliveries/message.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -101,4 +102,17 @@ test("legacy content parts are hidden only after the first part", () => {
     { text: "检查附件\n\n[附件：notes.txt · file-id]", attachments: [] },
   );
   assert.deepEqual(splitUserMessageContent([legacy]), { text: legacy, attachments: [] });
+});
+
+
+test("hides standalone delivery feedback after the user's text while retaining attachment metadata", () => {
+  const block = formatDeliveryResultsBlock([{ path: "/example/report.txt", name: "report.txt", status: "failed", reason: "interrupted" }]);
+  assert.deepEqual(splitUserMessageContent([...sentParts("next"), block]), { text: "next", attachments: sample });
+  assert.deepEqual(splitUserMessageContent(["next", block]), { text: "next", attachments: [] });
+  assert.deepEqual(splitUserMessageContent(["", block]), { text: "", attachments: [] });
+  assert.deepEqual(splitUserMessageContent([block]), { text: block, attachments: [] });
+  assert.deepEqual(splitUserMessageContent([`discuss ${DELIVERY_RESULTS_START}`, "ordinary text"]),
+    { text: `discuss ${DELIVERY_RESULTS_START}\nordinary text`, attachments: [] });
+  assert.deepEqual(splitUserMessageContent(["next", `quoted: ${block}`]), { text: `next\nquoted: ${block}`, attachments: [] });
+  assert.deepEqual(splitUserMessageContent(["next", block + "\nextra text"]), { text: `next\n${block}\nextra text`, attachments: [] });
 });

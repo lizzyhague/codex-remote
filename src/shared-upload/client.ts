@@ -1,3 +1,4 @@
+import { Readable } from "node:stream";
 import { localText, type LocalText } from "../shared/local-text.ts";
 import {
   type ClientRequest,
@@ -107,6 +108,54 @@ export class SharedUploadClient {
     return decoded(() => decodeUploadResponse(value));
   }
 
+  /** Stream a checked file without hiding source errors such as a change detected before its final chunk. */
+  async uploadStream(
+    ticket: string,
+    contentLength: number,
+    source: AsyncIterable<Uint8Array>,
+    signal?: AbortSignal,
+  ): Promise<PublicAttachment> {
+    if (signal?.aborted) throw cancelledError(signal.reason);
+    const value = await this.#send({
+      method: "POST", route: "/v1/uploads",
+      headers: { "content-type": "application/octet-stream", "content-length": contentLength, "x-upload-ticket": ticket },
+      source: Readable.from(source), preserveSourceError: true,
+      signal, totalTimeoutMs: this.#uploadTimeoutMs,
+    });
+    return decoded(() => decodeUploadResponse(value));
+  }
+
+  /** Resolve as soon as content headers arrive; the JSON deadline must not limit the download body. */
+  getContent(binding: AttachmentBinding, attachmentId: string, signal?: AbortSignal): Promise<IncomingMessage> {
+    const body = Buffer.from(JSON.stringify(binding));
+    return new Promise((resolve, reject) => {
+      const request = httpRequest({
+        socketPath: this.#socketPath, path: `/v1/attachments/${encodeURIComponent(attachmentId)}/content`,
+        method: "POST", ...(signal ? { signal } : {}),
+        headers: { "content-type": "application/json", "content-length": body.byteLength },
+      }, (response) => {
+        if (response.statusCode === 200) {
+          clearTimeout(totalTimer);
+          resolve(response);
+          return;
+        }
+        const invalid = () => new SharedUploadError("invalid_response", localText("upload.invalidResponse"), 502);
+        void collectResponse(response).then(() => reject(invalid()), (error: unknown) => {
+          const status = response.statusCode ?? 502;
+          reject(status >= 400 && status < 500 ? error : invalid());
+        }).finally(() => clearTimeout(totalTimer));
+      });
+      const totalTimer = setTimeout(() => request.destroy(timeoutError()), this.#requestTimeoutMs);
+      request.setTimeout(this.#idleTimeoutMs, () => request.destroy(timeoutError()));
+      request.on("error", (error) => {
+        clearTimeout(totalTimer);
+        reject(signal?.aborted ? cancelledError(signal.reason)
+          : error instanceof SharedUploadError ? error : connectionError(error));
+      });
+      request.end(body);
+    });
+  }
+
   async createLease(
     binding: AttachmentBinding,
     ownerId: string,
@@ -164,7 +213,8 @@ export class SharedUploadClient {
     route: string;
     headers?: Record<string, string | number> | undefined;
     body?: Buffer | null;
-    source?: IncomingMessage;
+    source?: IncomingMessage | Readable;
+    preserveSourceError?: boolean;
     signal?: AbortSignal | undefined;
     totalTimeoutMs: number;
   }): Promise<unknown> {
@@ -172,32 +222,37 @@ export class SharedUploadClient {
     return new Promise((resolve, reject) => {
       let settled = false;
       let request: ClientRequest | null = null;
-      const finish = (error: SharedUploadError | null, value?: unknown) => {
+      let sent = !source;
+      let received = false;
+      let responseValue: unknown;
+      const succeed = () => { if (sent && received) finish(null, responseValue); };
+      const finish = (error: Error | null, value?: unknown) => {
         if (settled) return;
         settled = true;
         clearTimeout(totalTimer);
         signal?.removeEventListener("abort", onAbort);
-        source?.off("error", onSourceError);
+        if (!options.preserveSourceError) source?.off("error", onSourceError);
         source?.off("close", onSourceClose);
+        source?.off("end", onSourceEnd);
         if (error) {
           if (request) {
             source?.unpipe(request);
             request.destroy();
           }
+          if (options.preserveSourceError) source?.destroy();
           reject(error);
         } else {
           resolve(value);
         }
       };
       const onAbort = () => {
-        const reason: unknown = signal?.reason;
-        finish(reason instanceof SharedUploadError
-          ? reason
-          : new SharedUploadError("upload_cancelled", localText("upload.cancelled"), 400));
+        finish(cancelledError(signal?.reason));
       };
-      const onSourceError = () => finish(interruptedError());
+      const onSourceEnd = () => { sent = true; succeed(); };
+      const onSourceError = (error: Error) => finish(options.preserveSourceError ? error : interruptedError());
       const onSourceClose = () => {
-        if (!source?.complete) finish(interruptedError());
+        const complete = source && "complete" in source ? source.complete : source?.readableEnded;
+        if (!complete) finish(interruptedError());
       };
       const totalTimer = setTimeout(() => {
         console.error(`A shared upload service request exceeded its total time limit: ${options.method} ${options.route}`);
@@ -217,7 +272,7 @@ export class SharedUploadClient {
         headers: options.headers,
       }, (response) => {
         void collectResponse(response).then(
-          (value) => finish(null, value),
+          (value) => { received = true; responseValue = value; succeed(); },
           (error: unknown) => {
             if (settled) return;
             finish(error instanceof SharedUploadError
@@ -236,7 +291,8 @@ export class SharedUploadClient {
         finish(timeoutError());
       });
       if (source) {
-        source.once("error", onSourceError);
+        source.once("end", onSourceEnd);
+        source.on("error", onSourceError);
         source.once("close", onSourceClose);
         source.pipe(request);
       } else {
@@ -320,4 +376,9 @@ function connectionError(error: Error): SharedUploadError {
     localText("upload.unavailable"),
     503,
   );
+}
+
+function cancelledError(reason: unknown): SharedUploadError {
+  return reason instanceof SharedUploadError
+    ? reason : new SharedUploadError("upload_cancelled", localText("upload.cancelled"), 400);
 }
