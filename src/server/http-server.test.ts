@@ -905,3 +905,74 @@ for (const reset of ["none", "invalid", "valid", "pong"] as const) {
     assert.equal(probes, reset === "valid" || reset === "pong" ? 6 : 3);
   });
 }
+
+test("delivery downloads enforce auth, methods, expiry and upstream error mapping", async (t) => {
+  const { Readable } = await import("node:stream");
+  const { SharedUploadError } = await import("../shared-upload/types.ts");
+  const { localText } = await import("../shared/local-text.ts");
+  const id = "11111111-1111-4111-8111-111111111111";
+  let exists = true;
+  let expires = Date.now() + 100000;
+  let length = "5";
+  let calls = 0;
+  let error: Error | null = null;
+  const server = new RemoteWebSocketServer({ token: "test-secret", services: emptyServices(new EmptyTransport()), webRoot: WEB_ROOT,
+    findDelivery: () => exists ? { path: "/example/file", name: "报告.txt", status: "available", attachmentId: id, size: 5,
+      expiresAtMs: expires, binding: { caller: "codex", projectId: "p", sessionId: "thread" } } : null,
+    uploads: { async upload() { throw new Error("unused"); }, async getContent(binding) {
+      calls++;
+      assert.equal(binding.caller, "codex");
+      if (error) throw error;
+      const stream = Readable.from([Buffer.from("hello")]) as import("node:http").IncomingMessage;
+      stream.headers = { "content-length": length }; return stream;
+    } } });
+  const address = await server.listen(0);
+  t.after(() => server.close());
+  const url = `http://${address.host}:${address.port}/deliveries/${id}`;
+  assert.equal((await fetch(url)).status, 401);
+  const cookie = await loginCookie(address);
+  const headers = { cookie };
+  assert.equal((await fetch(url, { headers: { ...headers, origin: "https://evil.example" } })).status, 403);
+  assert.equal((await fetch(url, { method: "POST", headers })).status, 405);
+  assert.equal((await fetch(url.replace(id, "bad"), { headers })).status, 404);
+  expires = Date.now() - 1;
+  assert.equal((await fetch(url, { headers })).status, 410);
+  assert.equal(calls, 0);
+  expires = Date.now() + 100000;
+  for (const method of ["GET", "HEAD"]) {
+    const response = await fetch(url, { method, headers });
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), method === "GET" ? "hello" : "");
+    assert.equal(response.headers.get("content-length"), "5");
+    assert.equal(response.headers.get("content-type"), "application/octet-stream");
+    assert.match(response.headers.get("content-disposition")!, /filename\*=UTF-8''%E6%8A%A5%E5%91%8A.txt/u);
+    assert.match(response.headers.get("content-security-policy")!, /sandbox/u);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+  }
+  length = "6";
+  assert.equal((await fetch(url, { headers })).status, 502);
+  for (const [status, code, expected] of [[404, "attachment_unavailable", 410], [404, "not_found", 503], [503, "upload_service_unavailable", 503], [500, "failure", 502]] as const) {
+    error = new SharedUploadError(code, localText("upload.unavailable"), status);
+    assert.equal((await fetch(url, { headers })).status, expected);
+  }
+  exists = false;
+  assert.equal((await fetch(url, { headers })).status, 404);
+});
+
+test("server shutdown cancels a download waiting for the content service", async (t) => {
+  let fetching = false;
+  const server = new RemoteWebSocketServer({ token: "test-secret", services: emptyServices(new EmptyTransport()), webRoot: WEB_ROOT,
+    findDelivery: () => ({ path: "/example/file", name: "file", status: "available", attachmentId: "id", size: 1,
+      expiresAtMs: Date.now() + 100000, binding: { caller: "codex", projectId: "p", sessionId: "s" } }),
+    uploads: { async upload() { throw new Error("unused"); }, async getContent(_binding, _id, signal) {
+      fetching = true;
+      return new Promise((_resolve, reject) => signal!.addEventListener("abort", () => reject(new Error("stopping")), { once: true }));
+    } } });
+  const address = await server.listen(0);
+  t.after(() => server.close());
+  const cookie = await loginCookie(address);
+  const response = fetch(`http://${address.host}:${address.port}/deliveries/11111111-1111-4111-8111-111111111111`, { headers: { cookie } });
+  while (!fetching) await delay(5);
+  await server.close();
+  assert.equal((await response).status, 503);
+});

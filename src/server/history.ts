@@ -1,3 +1,4 @@
+import type { PublicDeliveryResult } from "../deliveries/prepare.ts";
 import type { LocalText } from "../shared/local-text.ts";
 import type { ThreadItem } from "../generated/v2/ThreadItem.ts";
 import type { Turn } from "../generated/v2/Turn.ts";
@@ -24,6 +25,7 @@ export type BrowserTimelineItem = {
   text: string;
   /** Present only for user messages with Remote attachments; sourced from a separate path block, never inferred from text. */
   attachments?: MessageAttachment[];
+  deliveries?: PublicDeliveryResult[];
 };
 
 export type BrowserTaskSnapshot = {
@@ -71,8 +73,9 @@ export function toBrowserOpenedSession(
 export function toBrowserTasks(
   turns: Turn[],
   mappings: readonly AttachmentDisplayMapping[] = [],
+  deliveriesByItem: ReadonlyMap<string, PublicDeliveryResult[]> = new Map(),
 ): BrowserTaskSnapshot[] {
-  return turns.map((turn) => toBrowserTask(turn, mappings));
+  return turns.map((turn) => toBrowserTask(turn, mappings, deliveriesByItem));
 }
 
 /** Collect records from Remote's separate path block after a user message to complete the display index. */
@@ -107,6 +110,7 @@ function toBrowserSessionSummary(session: SessionSummary): BrowserSessionSummary
 function toBrowserTask(
   turn: Turn,
   mappings: readonly AttachmentDisplayMapping[],
+  deliveriesByItem: ReadonlyMap<string, PublicDeliveryResult[]>,
 ): BrowserTaskSnapshot {
   return {
     id: turn.id,
@@ -116,7 +120,7 @@ function toBrowserTask(
       `Error of history turn ${turn.id} withheld from the browser`,
     ),
     restoresInput: restoresInput(turn),
-    items: turn.items.flatMap((item) => toBrowserTimelineItem(item, mappings)),
+    items: turn.items.flatMap((item) => toBrowserTimelineItem(item, mappings, deliveriesByItem)),
   };
 }
 
@@ -136,6 +140,7 @@ function restoresInput(turn: Turn): boolean {
 function toBrowserTimelineItem(
   item: ThreadItem,
   mappings: readonly AttachmentDisplayMapping[],
+  deliveriesByItem: ReadonlyMap<string, PublicDeliveryResult[]>,
 ): BrowserTimelineItem[] {
   if (item.type === "userMessage") {
     const content = userMessageContent(item);
@@ -154,6 +159,7 @@ function toBrowserTimelineItem(
       type: "message",
       id: item.id,
       role: "assistant",
+      ...(deliveriesByItem.has(item.id) ? { deliveries: deliveriesByItem.get(item.id)! } : {}),
       text: redactKnownAttachmentPaths(item.text, mappings),
     }];
   }
@@ -162,6 +168,7 @@ function toBrowserTimelineItem(
       type: "message",
       id: item.id,
       role: "assistant",
+      ...(deliveriesByItem.has(item.id) ? { deliveries: deliveriesByItem.get(item.id)! } : {}),
       text: redactKnownAttachmentPaths(item.review, mappings),
     }];
   }
@@ -182,13 +189,14 @@ function userMessageContent(
 export function sliceBrowserTaskPage(
   turns: Turn[], mappings: readonly AttachmentDisplayMapping[] = [],
   maxTurns = HISTORY_PAGE_SIZE, byteBudget = HISTORY_PAGE_BYTE_BUDGET,
+  deliveriesByItem: ReadonlyMap<string, PublicDeliveryResult[]> = new Map(),
 ): { tasks: BrowserTaskSnapshot[]; olderTurns: Turn[] } {
   if (!Number.isSafeInteger(maxTurns) || maxTurns < 1) throw new RangeError("Invalid history page limit.");
   const tasks: BrowserTaskSnapshot[] = [];
   let start = turns.length;
   let bytes = 2;
   while (start > 0 && tasks.length < maxTurns) {
-    const task = toBrowserTask(turns[start - 1]!, mappings);
+    const task = toBrowserTask(turns[start - 1]!, mappings, deliveriesByItem);
     const size = Buffer.byteLength(JSON.stringify(task), "utf8") + (tasks.length ? 1 : 0);
     if (tasks.length && bytes + size > byteBudget) break;
     tasks.push(task);

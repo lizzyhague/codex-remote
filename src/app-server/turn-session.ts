@@ -194,6 +194,7 @@ export class CodexTurnSession {
     text: string,
     attachments: CodexTurnAttachment[] = [],
     settings: TurnSettingsOverride = {},
+    deliveryResultsBlock?: string | null,
   ): Promise<string> {
     if (this.#activeTurnId || this.#starting) {
       throw new Error("This session already has a running task.");
@@ -226,6 +227,7 @@ export class CodexTurnSession {
           text_elements: [],
         });
       }
+      if (deliveryResultsBlock) input.push({ type: "text", text: deliveryResultsBlock, text_elements: [] });
       const params: TurnStartParams = {
         threadId: this.#threadId,
         input,

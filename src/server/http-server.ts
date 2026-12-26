@@ -1,3 +1,4 @@
+import type { DeliveryResult } from "../deliveries/prepare.ts";
 import { localText, type LocalText } from "../shared/local-text.ts";
 import { randomUUID } from "node:crypto";
 import {
@@ -46,7 +47,8 @@ export type RemoteWebSocketServerOptions = {
   allowedOrigins?: string[];
   frameAncestors?: readonly string[];
   webRoot?: string;
-  uploads?: Pick<SharedUploadClient, "upload">;
+  uploads?: Pick<SharedUploadClient, "upload"> & Partial<Pick<SharedUploadClient, "getContent">>;
+  findDelivery?: (id: string) => Extract<DeliveryResult, { status: "available" }> | null | Promise<Extract<DeliveryResult, { status: "available" }> | null>;
 };
 
 const DEFAULT_WEB_ROOT = fileURLToPath(new URL("../../public/", import.meta.url));
@@ -104,6 +106,7 @@ export class RemoteWebSocketServer {
   /** Loaded and fixed at listen(); later frontend worktree changes require a restart. */
   #webAssets: WebAssets | null = null;
   readonly #uploads: RemoteWebSocketServerOptions["uploads"];
+  readonly #findDelivery: NonNullable<RemoteWebSocketServerOptions["findDelivery"]>;
   readonly #http: Server;
   readonly #webSockets: WebSocketServer;
   readonly #connections = new Map<WebSocket, BrowserConnection>();
@@ -129,6 +132,7 @@ export class RemoteWebSocketServer {
     this.#frameAncestors = frameAncestors.length ? frameAncestors.join(" ") : "'none'";
     this.#webRoot = options.webRoot ?? DEFAULT_WEB_ROOT;
     this.#uploads = options.uploads;
+    this.#findDelivery = options.findDelivery ?? ((id) => this.#services.workers.findDeliveryDownload?.(id) ?? null);
     this.#http = createServer((request, response) => {
       void this.#serveHttp(request, response).catch((error: unknown) => {
         console.error(error);
@@ -196,7 +200,7 @@ export class RemoteWebSocketServer {
       await this.#login(request, response);
       return;
     }
-    if (["/auth/session", "/raw", "/attachments/upload"].includes(pathname)) {
+    if (["/auth/session", "/raw", "/attachments/upload"].includes(pathname) || pathname.startsWith("/deliveries/")) {
       if (!this.#originAllowed(request)) {
         sendJson(response, 403, { error: { message: "The request origin doesn't match." } });
         return;
@@ -217,6 +221,7 @@ export class RemoteWebSocketServer {
       }
       return;
     }
+    if (pathname.startsWith("/deliveries/")) { await this.#serveDelivery(request, response, pathname); return; }
     if (pathname === "/raw") {
       await this.#serveRaw(request, response);
       return;
@@ -274,6 +279,73 @@ export class RemoteWebSocketServer {
     }
     response.setHeader("set-cookie", this.#auth.header(this.#auth.issue()));
     sendJson(response, 200, this.#authentication());
+  }
+
+  async #serveDelivery(request: IncomingMessage, response: ServerResponse, pathname: string): Promise<void> {
+    response.setHeader("cache-control", "no-store");
+    response.setHeader("x-content-type-options", "nosniff");
+    response.setHeader("content-security-policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'");
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      response.setHeader("allow", "GET, HEAD");
+      sendJson(response, 405, { error: { message: "Only GET or HEAD is allowed." } });
+      return;
+    }
+    const id = /^\/deliveries\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/u.exec(pathname)?.[1];
+    const delivery = id ? await this.#findDelivery(id) : null;
+    if (!delivery) {
+      sendJson(response, 404, { error: { message: "Delivery not found." } });
+      return;
+    }
+    if (delivery.expiresAtMs <= Date.now()) {
+      sendJson(response, 410, { error: { message: "Delivery expired." } });
+      return;
+    }
+    if (!this.#uploads?.getContent) {
+      sendJson(response, 503, { error: { message: "The shared upload service is unavailable." } });
+      return;
+    }
+    if (!this.#listening) {
+      this.#closeConnectionIfStopping(response);
+      sendJson(response, 503, { error: { message: "Service is stopping." } });
+      return;
+    }
+    const controller = new AbortController();
+    const disconnected = () => controller.abort();
+    response.once("close", disconnected);
+    this.#uploadsInFlight.add(controller);
+    let source: IncomingMessage | undefined;
+    try {
+      source = await this.#uploads.getContent(delivery.binding, id!, controller.signal);
+      if (response.destroyed) return;
+      if (controller.signal.aborted) { this.#closeConnectionIfStopping(response); sendJson(response, 503, { error: { message: "Service is stopping." } }); return; }
+      const length = parseUploadLength(source.headers["content-length"]);
+      if (length === null || length !== delivery.size) {
+        sendJson(response, 502, { error: { message: "The shared upload service returned invalid file metadata." } });
+        return;
+      }
+      response.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-length": length,
+        "content-disposition": downloadDisposition(delivery.name),
+      });
+      if (request.method === "HEAD") response.end();
+      else await pipeline(source, response, { signal: controller.signal });
+    } catch (error) {
+      if (response.destroyed) return;
+      if (controller.signal.aborted) { this.#closeConnectionIfStopping(response); sendJson(response, 503, { error: { message: "Service is stopping." } }); return; }
+      if (response.headersSent) { response.destroy(); return; }
+      const unavailableAttachment = error instanceof SharedUploadError &&
+        error.status === 404 && error.code === "attachment_unavailable";
+      const unavailableService = error instanceof SharedUploadError &&
+        (error.status === 404 || error.status === 503);
+      const status = unavailableAttachment ? 410 : unavailableService ? 503 : 502;
+      sendJson(response, status, { error: { message: status === 410 ? "Delivery expired."
+        : "The shared upload service is unavailable." } });
+    } finally {
+      source?.destroy();
+      response.off("close", disconnected);
+      this.#uploadsInFlight.delete(controller);
+    }
   }
 
   async #serveRaw(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -646,4 +718,11 @@ function rawDataToString(data: RawData): string {
     return Buffer.from(new Uint8Array(data)).toString("utf8");
   }
   return Buffer.from(data).toString("utf8");
+}
+
+function downloadDisposition(name: string): string {
+  const fallback = name.replace(/[^\x20-\x7e]|["\\]/gu, "_") || "download";
+  const encoded = encodeURIComponent(name.toWellFormed()).replace(/['()*]/gu, (character) =>
+    `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }

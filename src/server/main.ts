@@ -115,6 +115,7 @@ async function serve(
     appServer = new DirectoryAppServer({ workingDirectory: process.cwd(), codexBinary });
     await startup.guard(appServer.initialize(codexRemoteInitializeParams()));
     const locks = new ProjectTaskLocks();
+    const viewableRoots = buildViewableRoots(projects.rootPaths(), [previewRoot]);
     workers = new SessionWorkerManager({
       store: workerState,
       projects,
@@ -122,6 +123,7 @@ async function serve(
       settings,
       locks,
       uploads,
+      deliveryRoots: viewableRoots,
       attachmentIndex,
       workingDirectory: process.cwd(),
       codexBinary,
@@ -154,7 +156,8 @@ async function serve(
       wsCompression,
       frameAncestors,
       token,
-      fileRoots: buildViewableRoots(projects.rootPaths(), [previewRoot]),
+      fileRoots: viewableRoots,
+      findDelivery: (id) => workers!.findDeliveryDownload(id),
       allowedOrigins: readAllowedOrigins(process.env.CODEX_REMOTE_ALLOWED_ORIGINS),
       uploads,
       services: {

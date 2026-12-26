@@ -487,7 +487,7 @@ export class BrowserConnection {
       this.#detachSession();
     }
     this.#requireOpenCurrent(generation);
-    const page = sliceBrowserTaskPage(managed.opened.turns, mappings);
+    const page = sliceBrowserTaskPage(managed.opened.turns, mappings, undefined, undefined, this.#services.workers.sessionDeliveries?.(managed.opened.session.id));
     this.#olderTurns = page.olderTurns;
     return {
       ...this.#browserOpenedSession(
@@ -532,7 +532,7 @@ export class BrowserConnection {
     request: Extract<BrowserRequest, { type: "history.older" }>,
   ): { tasks: ReturnType<typeof toBrowserTasks>; hasOlder: boolean } {
     this.#requireSessionTarget(request);
-    const page = sliceBrowserTaskPage(this.#olderTurns, this.#historyMappings());
+    const page = sliceBrowserTaskPage(this.#olderTurns, this.#historyMappings(), undefined, undefined, this.#services.workers.sessionDeliveries?.(this.#sessionId!));
     this.#olderTurns = page.olderTurns;
     return {
       tasks: page.tasks,

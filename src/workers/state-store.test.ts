@@ -512,3 +512,49 @@ test("forgets a deleted session but leaves work that is still running", async (c
   assert.equal(store.require("task-2").status, "queued");
   assert.equal(store.require("task-3").status, "completed");
 });
+
+test("delivery records survive reopen, project public metadata and clean up per turn and thread", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "codex-deliveries-state-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const filename = path.join(root, "work.sqlite");
+  let store = await WorkerStateStore.open(filename);
+  const result = { path: "/example/report", name: "report", status: "available" as const,
+    attachmentId: "copy", size: 2, expiresAtMs: 100, binding: { caller: "codex" as const, projectId: "p", sessionId: "thread" } };
+  const messages = new Map([["one", "[file](/deliver?path=%2Fexample%2Freport)"], ["two", "[file](/deliver?path=%2Fexample%2Freport)"]]);
+  store.saveTurnDeliveries("thread", "turn", messages, [result], 1);
+  store.close();
+  store = await WorkerStateStore.open(filename);
+  t.after(() => store.close());
+  assert.equal(store.sessionDeliveries("thread").size, 2);
+  assert.equal(JSON.stringify([...store.sessionDeliveries("thread")]).includes('"binding"'), false);
+  assert.deepEqual(store.findDeliveryDownload("copy")?.binding, result.binding);
+  store.clearPendingDeliveries("thread", "wrong-turn");
+  assert.equal(store.pendingDeliveries("thread")?.nativeTurnId, "turn");
+  store.clearPendingDeliveries("thread", "turn");
+  assert.equal(store.pendingDeliveries("thread"), null);
+  store.saveTurnDeliveries("thread", "turn", messages, [result], 1);
+  store.deleteTurnDeliveries("thread", "turn");
+  assert.equal(store.sessionDeliveries("thread").size, 0);
+  assert.equal(store.findDeliveryDownload("copy"), null);
+  store.saveTurnDeliveries("thread", "turn", messages, [result], 1);
+  store.forgetThread("thread");
+  assert.equal(store.findDeliveryDownload("copy"), null);
+  assert.equal(store.pendingDeliveries("thread"), null);
+});
+
+test("recovery saves interrupted delivery results from completed and partial messages before task completion", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "codex-deliveries-recovery-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = await WorkerStateStore.open(path.join(root, "work.sqlite"));
+  t.after(() => store.close());
+  store.admit({ id: "task", clientMessageId: "message", threadId: "thread", projectId: "p", kind: "message", payload: "send", permissionMode: "manual", createdAtMs: 1 });
+  store.tryMarkRunning("task", "turn", "manual", 2);
+  store.setNativeTurnId("task", "turn", 2);
+  store.appendEvent("task", "thread", { type: "message.completed", itemId: "one", text: "[file](/deliver?path=%2Fexample%2Fone)" }, 3);
+  store.appendEvent("task", "thread", { type: "message.delta", itemId: "two", delta: "[file](/deliver?path=" }, 4);
+  store.appendEvent("task", "thread", { type: "message.delta", itemId: "two", delta: "%2Fexample%2Ftwo)" }, 5);
+  store.recoverInterrupted(6);
+  assert.equal(store.sessionDeliveries("thread").size, 2);
+  assert.ok(store.pendingDeliveries("thread")?.results.every((d) => d.status === "failed" && d.reason === "interrupted"));
+  assert.deepEqual(store.eventsForTask("task").slice(-3).map((s) => s.event.type), ["message.updated", "message.updated", "task.completed"]);
+});

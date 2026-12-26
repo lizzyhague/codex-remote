@@ -2505,6 +2505,7 @@ async function managerFixture(
     autoCompleteOnInterrupt?: boolean;
     persistedTaskPermissionMode?: "manual" | "full_access";
     uploads?: SessionWorkerManagerOptions["uploads"];
+    deliveryRoots?: string[];
     settings?: ApplicationSettingsStore;
   },
 ) {
@@ -2533,7 +2534,7 @@ async function managerFixture(
   const createManager = () => new SessionWorkerManager({
     store,
     projects: {} as ProjectCatalog,
-    trash: {} as TrashStore,
+    trash: { get: () => null } as unknown as TrashStore,
     locks,
     ...(options.settings ? { settings: options.settings } : {}),
     ...(options.maxWorkers ? { maxWorkers: options.maxWorkers } : {}),
@@ -2584,6 +2585,7 @@ async function managerFixture(
     },
     ...(options.uploads ? { uploads: options.uploads } : {}),
     attachmentIndex,
+    deliveryRoots: options.deliveryRoots ?? [],
   });
   const manager = createManager();
   managers.push(manager);
@@ -2629,6 +2631,7 @@ class FakeWorker {
   started = false;
   startedAttachments: Array<{ path: string }> = [];
   startedSettings: Record<string, unknown> | null = null;
+  deliveryFeedback: string | null = null;
   setPermissionsCalls = 0;
   startTurnCalls = 0;
   compactCalls = 0;
@@ -2768,6 +2771,7 @@ class FakeWorker {
         _text: string,
         attachments: Array<{ path: string }> = [],
         settings: Record<string, unknown> = {},
+        feedback?: string | null,
       ) => {
         thisOwner.#starting = true;
         try {
@@ -2780,6 +2784,7 @@ class FakeWorker {
           thisOwner.started = true;
           thisOwner.startedAttachments = attachments;
           thisOwner.startedSettings = settings;
+          thisOwner.deliveryFeedback = feedback ?? null;
           thisOwner.#activeTurnId = "native-turn-1";
           thisOwner.#stream({
             type: "turn_started",
@@ -2957,13 +2962,13 @@ class FakeWorker {
     });
   }
 
-  emitAssistant(text: string): void {
+  emitAssistant(text: string, itemId = "assistant-1"): void {
     if (!this.#activeTurnId) return;
     this.#stream({
       type: "assistant_text_completed",
       threadId: this.#threadId,
       turnId: this.#activeTurnId,
-      itemId: "assistant-1",
+      itemId,
       text,
     });
   }
@@ -3023,3 +3028,87 @@ function isProjectMismatch(error: unknown): boolean {
     error.code === "session_project_mismatch" &&
     /不属于所选项目/u.test(zh(error.text));
 }
+
+
+for (const cancel of ["none", "stop", "shutdown"] as const) test(`delivery finalization: ${cancel}`, async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "codex-delivery-worker-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "report.txt");
+  await fs.writeFile(file, "content");
+  let copies = 0;
+  let copying = false;
+  let binding: { caller: "codex" | "grok" | "claude"; projectId: string; sessionId: string };
+  const uploads: NonNullable<SessionWorkerManagerOptions["uploads"]> = {
+    async createLease() { throw new Error("unused"); }, async renewLease() { throw new Error("unused"); }, async releaseLease() {},
+    async createTicket(input) { binding = input; return { ticket: "ticket", attachment: input, expiresAtMs: 100 }; },
+    async uploadStream(_ticket, size, source, signal) {
+      copying = true;
+      if (cancel !== "none") {
+        await new Promise<void>((resolve) => signal!.addEventListener("abort", () => resolve(), { once: true }));
+        signal!.throwIfAborted();
+      }
+      for await (const _chunk of source) {}
+      copies++;
+      return { ...binding!, id: "copy", originalName: "report.txt", declaredMime: "text/plain", detectedMime: "text/plain", kind: "file", size, sha256: "hash", createdAtMs: 1, expiresAtMs: Date.now() + 100000 };
+    },
+  };
+  const f = await managerFixture(t, { offlineGraceMs: 5000, deliveryRoots: [root], uploads });
+  const events: Array<Record<string, unknown>> = [];
+  f.manager.onEvent((event) => events.push(event.event));
+  f.manager.clientAuthenticated("phone"); f.manager.start();
+  const accepted = await f.manager.enqueueMessage("project-1", "thread-1", "delivery-message", "file");
+  const worker = await f.waitForWorker();
+  const link = `[file](/deliver?path=${encodeURIComponent(file)})`;
+  worker.emitAssistant(link, "one"); worker.emitAssistant(link, "two");
+  worker.complete("completed");
+  await waitFor(() => copying);
+  if (cancel === "stop") await f.manager.stopTask("thread-1");
+  if (cancel === "shutdown") await f.manager.close();
+  await waitFor(() => ["completed", "interrupted"].includes(f.store.require(accepted.taskId).status));
+  assert.equal(f.store.require(accepted.taskId).status, cancel === "none" ? "completed" : "interrupted");
+  const updates = events.filter((e) => e.type === "message.updated");
+  assert.equal(updates.length, 2);
+  assert.equal(JSON.stringify(updates).includes('"binding"'), false);
+  assert.ok(events.findIndex((e) => e.type === "message.updated") < events.findIndex((e) => e.type === "task.completed"));
+  assert.equal(copies, cancel === "none" ? 1 : 0);
+  assert.equal(f.store.pendingDeliveries("thread-1")?.results[0]?.status, cancel === "none" ? "available" : "failed");
+  if (cancel === "none") {
+    await waitFor(() => worker.closeCount > 0);
+    await f.manager.enqueueMessage("project-1", "thread-1", "next-message", "next");
+    await waitFor(() => f.workers.length === 2 && f.workers[1]!.started);
+    assert.match(f.workers[1]!.deliveryFeedback!, /AI_REMOTE_DELIVERY_RESULTS_V1/u);
+    assert.equal(f.store.pendingDeliveries("thread-1"), null);
+    f.workers[1]!.complete("completed");
+  }
+});
+
+test("compact and a failed SDK handover retain pending delivery feedback", async (t) => {
+  const f = await managerFixture(t, { offlineGraceMs: 5000, beforeStartTurn: async () => { throw new Error("not accepted"); } });
+  const results = [{ path: "/example/file", name: "file", status: "failed" as const, reason: "unavailable" as const }];
+  f.store.saveTurnDeliveries("thread-1", "previous", new Map([["reply", "[file](/deliver?path=%2Fexample%2Ffile)"]]), results, 1);
+  f.manager.clientAuthenticated("phone"); f.manager.start();
+  const compact = await f.manager.enqueueCommandTask("project-1", "thread-1", "compact-feedback", "compact");
+  await waitFor(() => f.workers.length > 0 && f.workers[0]!.compactCalls > 0);
+  assert.equal(f.store.pendingDeliveries("thread-1")?.nativeTurnId, "previous");
+  assert.equal(f.workers[0]!.deliveryFeedback, null);
+  f.workers[0]!.complete("completed");
+  await waitFor(() => f.store.require(compact.taskId).status === "completed");
+  const failed = await f.manager.enqueueMessage("project-1", "thread-1", "failed-feedback", "next");
+  await waitFor(() => f.store.require(failed.taskId).status === "failed");
+  assert.equal(f.store.pendingDeliveries("thread-1")?.nativeTurnId, "previous");
+});
+
+test("rewind removes delivery records and feedback; permanent deletion removes downloads", async (t) => {
+  const f = await managerFixture(t, { offlineGraceMs: 5000 });
+  const result = { path: "/example/file", name: "file", status: "available" as const, attachmentId: "copy", size: 1,
+    expiresAtMs: 100, binding: { caller: "codex" as const, projectId: "project-1", sessionId: "thread-1" } };
+  const messages = new Map([["reply", "[file](/deliver?path=%2Fexample%2Ffile)"]]);
+  f.store.saveTurnDeliveries("thread-1", "previous", messages, [result], 1);
+  assert.ok(f.manager.findDeliveryDownload("copy"));
+  await f.manager.runCommand("project-1", "thread-1", "rewind-request", "rewind", null, null, "previous");
+  assert.equal(f.manager.findDeliveryDownload("copy"), null);
+  assert.equal(f.store.pendingDeliveries("thread-1"), null);
+  f.store.saveTurnDeliveries("thread-1", "previous", messages, [result], 1);
+  await f.manager.forgetSession("thread-1");
+  assert.equal(f.manager.findDeliveryDownload("copy"), null);
+});

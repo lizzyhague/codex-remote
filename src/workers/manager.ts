@@ -1,3 +1,6 @@
+import { findDeliveryLinks } from "../../public/markdown.js";
+import { interruptedDeliveries, prepareDeliveries, type DeliveryResult } from "../deliveries/prepare.ts";
+import { formatDeliveryResultsBlock } from "../deliveries/message.ts";
 import { SessionMetricsStore } from "../sessions/metrics.ts";
 import { randomUUID } from "node:crypto";
 
@@ -134,7 +137,8 @@ export type SessionWorkerManagerOptions = {
   uploads?: Pick<
     SharedUploadClient,
     "createLease" | "renewLease" | "releaseLease"
-  >;
+  > & Partial<Pick<SharedUploadClient, "createTicket" | "uploadStream">>;
+  deliveryRoots?: readonly string[];
   attachmentIndex?: AttachmentDisplayIndex;
   settings?: ApplicationSettingsStore;
 };
@@ -154,6 +158,9 @@ type ActiveWorker = {
   startTimer: NodeJS.Timeout | null;
   /** The compaction command has reached Codex; from this point the task cannot be stopped. */
   compactIssued: boolean;
+  deliveryMessages: Map<string, string>;
+  deliveryAbort: AbortController | null;
+  nativeTurnId: string | null;
 };
 
 /** Source that canceled a starting task; the first source wins and later sources do not overwrite it. */
@@ -208,6 +215,7 @@ export class SessionWorkerManager {
   readonly #now: () => number;
   readonly #workerFactory: WorkerFactory;
   readonly #availableMemory: () => Promise<MemoryReading>;
+  readonly #deliveryRoots: readonly string[];
   readonly #uploads: SessionWorkerManagerOptions["uploads"];
   readonly #attachmentIndex: AttachmentDisplayIndex | null;
   readonly #settings: ApplicationSettingsStore | undefined;
@@ -266,6 +274,7 @@ export class SessionWorkerManager {
     this.#workerFactory = options.workerFactory ?? SessionWorker.create;
     this.#availableMemory = options.availableMemory ?? readAvailableMemory;
     this.#uploads = options.uploads;
+    this.#deliveryRoots = options.deliveryRoots ?? [];
     this.#attachmentIndex = options.attachmentIndex ?? null;
     this.#settings = options.settings;
     this.#store.recoverInterrupted(this.#now());
@@ -533,6 +542,8 @@ export class SessionWorkerManager {
   }
 
   async stopTask(threadId: string): Promise<{ requested: boolean; reason?: string }> {
+    const delivery = this.#workers.get(threadId);
+    if (delivery?.deliveryAbort) { delivery.interruptionReason = "user_requested"; delivery.deliveryAbort.abort(); return { requested: true }; }
     if (this.#workers.get(threadId)?.compactIssued) {
       return { requested: false, reason: "compact_started" };
     }
@@ -660,6 +671,7 @@ export class SessionWorkerManager {
             lines: [localText("command.rewindStale")],
           };
         }
+        this.#store.deleteTurnDeliveries(threadId, targetTurnId);
         return {
           kind: "rewind",
           outcome,
@@ -811,6 +823,9 @@ export class SessionWorkerManager {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    for (const active of this.#workers.values()) {
+      if (active.deliveryAbort) { active.interruptionReason = "backend_stopping"; active.deliveryAbort.abort(); }
+    }
     if (this.#offlineTimer) clearTimeout(this.#offlineTimer);
     if (this.#queueRetryTimer) clearTimeout(this.#queueRetryTimer);
     if (this.#attachmentLeaseTimer) clearInterval(this.#attachmentLeaseTimer);
@@ -1286,6 +1301,7 @@ export class SessionWorkerManager {
         interruptionReason: launching.cancelReason,
         startTimer: null,
         compactIssued: false,
+        deliveryMessages: new Map(), deliveryAbort: null, nativeTurnId: null,
       };
       this.#workers.set(task.threadId, active);
       this.#applyAttachmentMappings(task.threadId, this.peekAttachmentMappings(task.threadId));
@@ -1301,6 +1317,7 @@ export class SessionWorkerManager {
         return;
       }
 
+      const feedback = task.kind === "message" ? this.#store.pendingDeliveries(task.threadId) : null;
       let startPromise: Promise<string | null>;
       // Compaction is not a conversation turn, so pending settings remain for the next message.
       const submittedSettings = task.kind === "message"
@@ -1311,6 +1328,7 @@ export class SessionWorkerManager {
           task.payload,
           attachments,
           turnSettingsOverride(submittedSettings),
+          feedback ? formatDeliveryResultsBlock(feedback.results) : null,
         );
       } else {
         // Codex does not guarantee the session context left by interrupted compaction, so once sent it cannot stop.
@@ -1326,6 +1344,7 @@ export class SessionWorkerManager {
         await worker.turns.interruptActiveTurn().catch(() => false);
       }
       const nativeTurnId = await startPromise;
+      if (feedback) this.#store.clearPendingDeliveries(task.threadId, feedback.nativeTurnId);
       // Delivery occurs only when Codex accepts the turn; retain it on failure so the user's next message carries it again.
       if (submittedSettings) {
         this.#clearSubmittedTurnSettings(task.threadId, worker, submittedSettings);
@@ -1422,12 +1441,23 @@ export class SessionWorkerManager {
     if (!active || active.finishing) return;
     if (event.type === "turn_started") {
       this.#clearStartTimer(active);
+      active.nativeTurnId = event.turnId;
       this.#store.setNativeTurnId(active.task.id, event.turnId, this.#now());
     }
 
     const browserEvent = this.#browserStreamEvent(active, event);
     if (!browserEvent) return;
+    if (typeof browserEvent.itemId === "string") {
+      if (browserEvent.type === "message.completed") active.deliveryMessages.set(browserEvent.itemId, String(browserEvent.text ?? ""));
+      else if (browserEvent.type === "message.delta") active.deliveryMessages.set(browserEvent.itemId,
+        (active.deliveryMessages.get(browserEvent.itemId) ?? "") + String(browserEvent.delta ?? ""));
+    }
     if (event.type === "turn_completed") {
+      if ([...active.deliveryMessages.values()].some((text) => findDeliveryLinks(text).length)) {
+        active.finishing = true;
+        void this.#holdClosing(this.#finishDeliveries(active, event, browserEvent)).catch((error) => console.error("Delivery finalization failed", error));
+        return;
+      }
       active.finishing = true;
       this.#cancelPendingRequests(active);
       const status = event.status === "interrupted"
@@ -1457,6 +1487,58 @@ export class SessionWorkerManager {
       this.#now(),
     );
     this.#emit(stored, "session");
+  }
+
+  #saveInterruptedDeliveries(active: ActiveWorker): void {
+    this.#saveDeliveryResults(active, interruptedDeliveries([...active.deliveryMessages.values()]));
+  }
+
+  #saveDeliveryResults(active: ActiveWorker, results: DeliveryResult[]): void {
+    if (!results.length) return;
+    const turnId = active.nativeTurnId ?? active.worker.turns.activeTurnId ?? active.task.nativeTurnId ?? active.task.id;
+    this.#store.saveTurnDeliveries(active.task.threadId, turnId, active.deliveryMessages, results, this.#now());
+    const records = this.#store.sessionDeliveries(active.task.threadId);
+    for (const itemId of active.deliveryMessages.keys()) {
+      const deliveries = records.get(itemId);
+      if (!deliveries) continue;
+      this.#emit(this.#store.appendEvent(active.task.id, active.task.threadId, { type: "message.updated",
+        sessionId: active.task.threadId, taskId: active.task.id, nativeTurnId: turnId, itemId, deliveries }, this.#now()), "session");
+    }
+  }
+
+  async #finishDeliveries(active: ActiveWorker, event: Extract<CodexStreamEvent, { type: "turn_completed" }>, browserEvent: Record<string, unknown> & { type: string }): Promise<void> {
+    this.#cancelPendingRequests(active);
+    active.nativeTurnId = event.turnId;
+    const source = [...active.deliveryMessages.values()];
+    const controller = new AbortController();
+    active.deliveryAbort = controller;
+    if (this.#closed || active.interruptionReason) controller.abort();
+    let results: DeliveryResult[];
+    try {
+      if (event.status !== "completed" || controller.signal.aborted) results = interruptedDeliveries(source);
+      else if (!this.#uploads?.createTicket || !this.#uploads.uploadStream) {
+        results = interruptedDeliveries(source).map((d) => ({ ...d, status: "failed", reason: "upload_failed" }));
+      } else results = await prepareDeliveries({ source, roots: this.#deliveryRoots,
+        binding: { caller: "codex", projectId: active.task.projectId, sessionId: active.task.threadId },
+        client: { createTicket: this.#uploads.createTicket.bind(this.#uploads), uploadStream: this.#uploads.uploadStream.bind(this.#uploads) }, signal: controller.signal });
+    } catch {
+      results = interruptedDeliveries(source).map((d) => ({ ...d, status: "failed", reason: controller.signal.aborted ? "interrupted" : "upload_failed" }));
+    }
+    if (controller.signal.aborted) results = interruptedDeliveries(source);
+    this.#saveDeliveryResults(active, results);
+    const status = controller.signal.aborted ? "interrupted" : event.status === "failed" ? "failed" : event.status === "interrupted" ? "interrupted" : "completed";
+    const stored = this.#store.tryFinish(active.task.id, ["queued", "running", "waiting_for_permission"], status,
+      { ...browserEvent, status, interruptionReason: active.interruptionReason }, this.#now(),
+      { error: event.error, interruptionReason: active.interruptionReason });
+    active.deliveryAbort = null;
+    if (stored) this.#emit(stored, "session");
+    await this.#cleanupActive(active);
+  }
+
+  sessionDeliveries(threadId: string) { return this.#store.sessionDeliveries(threadId); }
+  findDeliveryDownload(id: string) {
+    const result = this.#store.findDeliveryDownload(id);
+    return result && this.#trash.get(result.threadId)?.state !== "deleting" ? result : null;
   }
 
   #handleApprovalEvent(event: ApprovalEvent): void {
@@ -1610,6 +1692,7 @@ export class SessionWorkerManager {
     if (active.finishing || this.#workers.get(active.task.threadId) !== active) return;
     active.finishing = true;
     this.#cancelPendingRequests(active);
+    this.#saveInterruptedDeliveries(active);
     const stored = this.#store.tryFinish(
       active.task.id,
       ["queued", "running", "waiting_for_permission"],
@@ -1654,6 +1737,7 @@ export class SessionWorkerManager {
     if (active.finishing || this.#workers.get(active.task.threadId) !== active) return;
     active.finishing = true;
     this.#cancelPendingRequests(active);
+    this.#saveInterruptedDeliveries(active);
     const status = active.interruptionReason === "user_requested" ||
         active.interruptionReason === "backend_stopping"
       ? "interrupted"
@@ -1687,6 +1771,7 @@ export class SessionWorkerManager {
     active.finishing = true;
     console.error(`Session worker ${active.task.threadId} failed: ${errorMessage(error)}`);
     this.#cancelPendingRequests(active);
+    this.#saveInterruptedDeliveries(active);
     const stored = this.#store.tryFinish(active.task.id, [
       "queued",
       "running",
@@ -1808,6 +1893,7 @@ export class SessionWorkerManager {
         active.interruptionReason ??= reason;
         active.finishing = true;
         this.#cancelPendingRequests(active);
+        this.#saveInterruptedDeliveries(active);
         const stored = this.#store.tryFinish(
           task.id,
           ["queued", "running", "waiting_for_permission"],

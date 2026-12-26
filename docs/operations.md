@@ -115,7 +115,7 @@ first rather than only at the web entry point.
 ## Sign-in
 
 The browser hands the token to `/auth/login`, and the service issues an `HttpOnly`, `Secure`, `SameSite=Strict`
-signed cookie shared by the WebSocket, attachment uploads and file viewing. The cookie does not depend on an
+signed cookie shared by the WebSocket, attachment uploads, file viewing and delivery downloads. The cookie does not depend on an
 in-memory session table, so restarting the service does not sign devices out; changing `CODEX_REMOTE_TOKEN`
 invalidates every old cookie at once.
 
@@ -134,8 +134,20 @@ permission profile.
 
 A session can hand over `/view?path=<URL-encoded absolute path>` links. `/raw` reads only inside project roots
 resolved with `realpath` at start-up and accepts only `.md` and common image extensions; relative paths,
-directories, source files and symlink escapes all return 404, and there is no download or directory browsing. It
+directories, source files and symlink escapes all return 404, and the viewer does not browse directories; downloads use delivery below. It
 requires the sign-in cookie, and responses forbid caching and carry `nosniff` and a sandboxed CSP.
+
+## Delivering files for download
+
+To deliver a file, the assistant writes a normal Markdown link in its reply: `[Download report](/deliver?path=%2Fexample%2Fproject%2Freport.pdf)`. The target is `/deliver?path=` followed by the URL-encoded absolute path of the actual file. Links inside inline code, code blocks or image syntax do not deliver files. `/deliver` is a reply marker, not a page to open directly; do not construct `/deliveries/<id>` URLs yourself.
+
+Delivery uses the same allowed roots as `/view`, including `~/preview`. Only individual regular files up to 25 MiB are accepted; directories, sensitive file names and symlinks outside the allowed roots are rejected. Each turn supports up to 100 unique paths. A `/view` preview and a `/deliver` download may be offered for the same file.
+
+Copies are saved after the whole reply turn finishes. Until results arrive, a completed assistant segment in the active turn shows a non-clickable “Preparing delivery…” card. It becomes a download card or a failure card when preparation finishes. Stopped or failed turns are marked as interrupted and are not delivered. The assistant receives delivery results with its next input, separately from the user's visible message.
+
+Download cards show the filename, source directory, size and expiry date. Copies are kept by the shared upload service for 30 days. Clicking Download first checks availability with HEAD, then downloads through the authenticated `/deliveries/<id>` GET endpoint. Expired copies return 410; a temporarily unavailable service returns 503. Responses disable caching, force attachment download and include `nosniff` and a sandbox CSP. Downloads remain available for conversations in Trash; permanent deletion or rewinding away the reply removes access.
+
+Delivery records and pending feedback are stored in `work.sqlite`; downloads require the login cookie.
 
 ## Codex Remote auxiliary state and backups
 
@@ -151,7 +163,7 @@ service are not in the table either and must be restored from their own sources.
 | `CODEX_REMOTE_STATE_FILE` | Trash registry: thread ID, project ID, deletion time, restore target, move / restore / permanent-delete stage | Low |
 | `CODEX_REMOTE_MARKS_FILE` | Pinned-session records; defaults to `marks.json` next to the trash file | Low |
 | `CODEX_REMOTE_SETTINGS_FILE` | App settings JSON: additional developer instructions, new-session default model, reasoning effort and permissions; defaults to `settings.json` next to the trash file | Medium; treat like user instructions |
-| `CODEX_REMOTE_WORK_STATE_FILE` | Worker SQLite: accepted messages, task states, redacted events, tool output | High; treat like conversation data |
+| `CODEX_REMOTE_WORK_STATE_FILE` | Worker SQLite: accepted messages, task states, redacted events, tool output, delivery records and pending feedback | High; treat like conversation data |
 | `attachment-index/` in the worker state directory | Per-session attachment display index: attachment ID, original name and real local path | High; treat like local paths and attachment metadata |
 
 After every write, the JSON files and the attachment index sync both the file and its directory, and the save

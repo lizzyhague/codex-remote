@@ -767,3 +767,14 @@ test("markers typed by the user on another client stay ordinary text", () => {
     attachments: [],
   }]);
 });
+
+test("delivery feedback is a separate input block and does not change the user echo", async () => {
+  const transport = new FakeTransport();
+  transport.nextResult = { turn: { id: "turn-1" } };
+  const session = new CodexTurnSession(transport, "thread-1");
+  await session.startTextTurn("next", [], {}, "delivery feedback");
+  const request = transport.requests.find((entry) => entry.method === "turn/start");
+  assert.ok(request);
+  const input = (request.params as { input: Array<{ text: string }> }).input;
+  assert.deepEqual(input.map((part) => part.text), ["next", "delivery feedback"]);
+});

@@ -105,7 +105,7 @@ Worker 异常退出只会把那个任务标成 `failed`，不影响 HTTP 服务�
 ## 登录
 
 浏览器把令牌交给 `/auth/login`，服务签发 `HttpOnly`、`Secure`、`SameSite=Strict` 的
-签名 cookie，WebSocket、附件上传和文件查看共用它。cookie 不依赖内存会话表，重启服务
+签名 cookie，WebSocket、附件上传、文件查看和交付下载共用它。cookie 不依赖内存会话表，重启服务
 不会让已登录设备退出；换 `CODEX_REMOTE_TOKEN` 会立即让全部旧 cookie 失效。
 
 ## 项目白名单
@@ -121,8 +121,29 @@ Worker 异常退出只会把那个任务标成 `failed`，不影响 HTTP 服务�
 
 会话可以交付 `/view?path=<URL 编码的绝对路径>` 链接。`/raw` 只读启动时经 `realpath`
 解析的项目根目录，只接受 `.md` 和常见图片后缀；相对路径、目录、源码、符号链接逃逸
-一律 404，不提供下载和目录浏览。需要登录 cookie，响应禁止缓存并带 `nosniff` 和沙箱
+一律 404，查看页不浏览目录，下载使用文件交付。需要登录 cookie，响应禁止缓存并带 `nosniff` 和沙箱
 CSP。
+
+## 交付文件供用户下载
+
+助手在回复正文中写普通 Markdown 链接，例如 `[下载报告](/deliver?path=%2Fexample%2Fproject%2Freport.pdf)`。
+链接目标是 `/deliver?path=` 加实际文件绝对路径的 URL 编码。行内代码、代码块和图片语法中的链接
+不执行交付。`/deliver` 是回复里的交付标记，不是直接打开的页面；不要自行拼造 `/deliveries/<id>`。
+
+交付与 `/view` 共用允许目录，包括 `~/preview`。只支持不超过 25 MiB 的单个普通文件；目录、敏感文件名
+以及指向允许范围外的符号链接会被拒绝。一轮最多交付 100 个不同路径。同一文件可以同时提供
+`/view` 预览链接与 `/deliver` 下载链接。
+
+整轮回复结束后才统一保存副本。进行中的回合里，已经说完的助手段落会先显示不可点击的
+“正在准备交付……”卡片，结果回来后变为下载卡片或失败卡片。停止或失败的回合标为中断未交付。
+交付结果会随下一轮输入单独回告助手，不写进用户可见的消息正文。
+
+下载卡片显示文件名、来源目录、大小和截止日期；共享上传服务保留副本 30 天。点击下载时先用
+HEAD 检查可用性，再通过需要登录鉴权的 `/deliveries/<id>` GET 接口下载。副本过期返回 410，
+服务暂不可用返回 503。响应禁止缓存，强制作为附件下载，并带 `nosniff` 和沙箱 CSP。
+回收站中的会话仍可下载；永久删除会话或用 rewind 撤回对应回复后，下载入口不再放行。
+
+交付记录与待回告结果保存在 `work.sqlite`，下载需要登录 cookie。
 
 ## Codex Remote 辅助状态与备份
 
@@ -136,7 +157,7 @@ thread 与完整历史的权威；下面的文件不包含那些原生 thread，
 | `CODEX_REMOTE_STATE_FILE` | 回收站登记：thread ID、项目 ID、删除时间、恢复目标、移入 / 恢复 / 永久删除阶段 | 低 |
 | `CODEX_REMOTE_MARKS_FILE` | 钉住会话记录；未设置时与回收站同目录的 `marks.json` | 低 |
 | `CODEX_REMOTE_SETTINGS_FILE` | 应用设置 JSON：附加 Developer 指令、新会话默认模型、思考强度与权限；未设置时与回收站同目录的 `settings.json` | 中，按用户指令对待 |
-| `CODEX_REMOTE_WORK_STATE_FILE` | Worker SQLite：已接受消息、任务状态、脱敏事件、工具输出 | 高，按对话数据对待 |
+| `CODEX_REMOTE_WORK_STATE_FILE` | Worker SQLite：已接受消息、任务状态、脱敏事件、工具输出、交付记录和待回告结果 | 高，按对话数据对待 |
 | Worker 状态目录下的 `attachment-index/` | 会话附件显示索引：附件 ID、原名和本机真实路径 | 高，按本机路径与附件元数据对待 |
 
 表中的 JSON 文件和附件索引写入后都会同步文件和所在目录，同步成功才算保存完成；

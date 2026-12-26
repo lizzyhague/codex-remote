@@ -1,3 +1,5 @@
+import { interruptedDeliveries, publicDeliveryResult, type DeliveryResult, type PublicDeliveryResult } from "../deliveries/prepare.ts";
+import { findDeliveryLinks } from "../../public/markdown.js";
 import { localText } from "../shared/local-text.ts";
 import { chmod, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -134,6 +136,19 @@ export class WorkerStateStore {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS worker_events_thread
         ON worker_events(thread_id, sequence);
+      CREATE TABLE IF NOT EXISTS session_deliveries (
+        thread_id TEXT NOT NULL, native_turn_id TEXT NOT NULL, item_id TEXT NOT NULL,
+        deliveries_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY(thread_id, item_id)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS session_deliveries_turn ON session_deliveries(thread_id, native_turn_id);
+      CREATE TABLE IF NOT EXISTS session_delivery_downloads (
+        attachment_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, native_turn_id TEXT NOT NULL,
+        name TEXT NOT NULL, size INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, binding_json TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS session_delivery_downloads_turn ON session_delivery_downloads(thread_id, native_turn_id);
+      CREATE TABLE IF NOT EXISTS session_pending_deliveries (
+        thread_id TEXT PRIMARY KEY, native_turn_id TEXT NOT NULL, results_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS worker_session_settings (
         thread_id TEXT PRIMARY KEY,
         full_access_enabled INTEGER NOT NULL
@@ -154,6 +169,62 @@ export class WorkerStateStore {
     }
     if (pruneObsoleteEvents(database) > 0) database.exec("VACUUM");
     return new WorkerStateStore(database);
+  }
+
+  saveTurnDeliveries(threadId: string, nativeTurnId: string, messages: ReadonlyMap<string, string>, results: DeliveryResult[], nowMs: number): void {
+    if (!results.length) return;
+    this.#database.exec("BEGIN IMMEDIATE");
+    try {
+      this.#database.prepare("DELETE FROM session_delivery_downloads WHERE thread_id = ? AND native_turn_id = ?").run(threadId, nativeTurnId);
+      this.#database.prepare("DELETE FROM session_deliveries WHERE thread_id = ? AND native_turn_id = ?").run(threadId, nativeTurnId);
+      const byPath = new Map(results.map((result) => [result.path, result]));
+      for (const [itemId, text] of messages) {
+        const deliveries = [...new Set(findDeliveryLinks(text).map((link) => link.path))]
+          .flatMap((file) => byPath.has(file) ? [publicDeliveryResult(byPath.get(file)!)] : []);
+        if (!deliveries.length) continue;
+        this.#database.prepare("INSERT OR REPLACE INTO session_deliveries VALUES (?, ?, ?, ?, ?)")
+          .run(threadId, nativeTurnId, itemId, JSON.stringify(deliveries), nowMs);
+      }
+      for (const result of results) {
+        if (result.status !== "available") continue;
+        this.#database.prepare("INSERT OR REPLACE INTO session_delivery_downloads VALUES (?, ?, ?, ?, ?, ?, ?)")
+          .run(result.attachmentId, threadId, nativeTurnId, result.name, result.size, result.expiresAtMs, JSON.stringify(result.binding));
+      }
+      this.#database.prepare("INSERT OR REPLACE INTO session_pending_deliveries VALUES (?, ?, ?, ?)")
+        .run(threadId, nativeTurnId, JSON.stringify(results), nowMs);
+      this.#database.exec("COMMIT");
+    } catch (error) { this.#database.exec("ROLLBACK"); throw error; }
+  }
+
+  sessionDeliveries(threadId: string): Map<string, PublicDeliveryResult[]> {
+    return new Map(this.#database.prepare("SELECT item_id, deliveries_json FROM session_deliveries WHERE thread_id = ?")
+      .all(threadId).map((row) => [String(row.item_id), JSON.parse(String(row.deliveries_json)) as PublicDeliveryResult[]]));
+  }
+
+  findDeliveryDownload(id: string): (Extract<DeliveryResult, { status: "available" }> & { threadId: string }) | null {
+    const row = this.#database.prepare("SELECT * FROM session_delivery_downloads WHERE attachment_id = ?").get(id);
+    if (!row) return null;
+    return { status: "available", path: "", attachmentId: id, threadId: String(row.thread_id), name: String(row.name),
+      size: Number(row.size), expiresAtMs: Number(row.expires_at_ms), binding: JSON.parse(String(row.binding_json)) };
+  }
+
+  pendingDeliveries(threadId: string): { nativeTurnId: string; results: DeliveryResult[] } | null {
+    const row = this.#database.prepare("SELECT * FROM session_pending_deliveries WHERE thread_id = ?").get(threadId);
+    return row ? { nativeTurnId: String(row.native_turn_id), results: JSON.parse(String(row.results_json)) } : null;
+  }
+
+  clearPendingDeliveries(threadId: string, nativeTurnId: string): void {
+    this.#database.prepare("DELETE FROM session_pending_deliveries WHERE thread_id = ? AND native_turn_id = ?").run(threadId, nativeTurnId);
+  }
+
+  deleteTurnDeliveries(threadId: string, nativeTurnId: string): void {
+    this.#database.exec("BEGIN IMMEDIATE");
+    try {
+      for (const table of ["session_deliveries", "session_delivery_downloads", "session_pending_deliveries"]) {
+        this.#database.prepare(`DELETE FROM ${table} WHERE thread_id = ? AND native_turn_id = ?`).run(threadId, nativeTurnId);
+      }
+      this.#database.exec("COMMIT");
+    } catch (error) { this.#database.exec("ROLLBACK"); throw error; }
   }
 
   sessionDesiredFullAccess(threadId: string): boolean | null {
@@ -473,6 +544,9 @@ export class WorkerStateStore {
         this.#database.exec("COMMIT");
         return { deleted: 0, keptActive };
       }
+      for (const table of ["session_deliveries", "session_delivery_downloads", "session_pending_deliveries"]) {
+        this.#database.prepare(`DELETE FROM ${table} WHERE thread_id = ?`).run(threadId);
+      }
       const result = this.#database.prepare(`
         DELETE FROM worker_tasks
         WHERE thread_id = ? AND status IN ('completed', 'interrupted', 'failed')
@@ -495,6 +569,20 @@ export class WorkerStateStore {
       ORDER BY created_at_ms
     `).all().map(readTaskRow);
     for (const task of active) {
+      const messages = new Map<string, string>();
+      for (const { event } of this.eventsForTask(task.id)) {
+        if (typeof event.itemId !== "string") continue;
+        if (event.type === "message.completed") messages.set(event.itemId, String(event.text ?? ""));
+        else if (event.type === "message.delta") messages.set(event.itemId, (messages.get(event.itemId) ?? "") + String(event.delta ?? ""));
+      }
+      const turnId = task.nativeTurnId ?? task.id;
+      this.saveTurnDeliveries(task.threadId, turnId, messages, interruptedDeliveries([...messages.values()]), nowMs);
+      const records = this.sessionDeliveries(task.threadId);
+      for (const itemId of messages.keys()) {
+        const deliveries = records.get(itemId);
+        if (deliveries) this.appendEvent(task.id, task.threadId, { type: "message.updated", sessionId: task.threadId,
+          taskId: task.id, nativeTurnId: turnId, itemId, deliveries }, nowMs);
+      }
       this.finish(task.id, "interrupted", {
         type: "task.completed",
         sessionId: task.threadId,

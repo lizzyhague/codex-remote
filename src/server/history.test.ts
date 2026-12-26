@@ -337,3 +337,15 @@ test("browser history preserves a single oversized turn and pages the rest witho
   assert.deepEqual([...first.tasks, ...older.tasks, ...latest.tasks].map((task) => task.id), ["0", "1", "2"]);
   assert.equal(latest.tasks[0]!.items[0]!.text.length, HISTORY_PAGE_BYTE_BUDGET);
 });
+
+test("history includes delivery cards on replies and counts them in the paging budget", () => {
+  const deliveries = [{ path: "/example/file", name: "file", status: "failed" as const, reason: "interrupted" as const }];
+  const turns = [turn("first", [{ type: "exitedReviewMode", id: "reply-1", review: "file" }]),
+    turn("second", [{ type: "exitedReviewMode", id: "reply-2", review: "file" }])];
+  const byItem = new Map([["reply-1", deliveries], ["reply-2", deliveries]]);
+  assert.deepEqual(toBrowserTasks(turns, [], byItem)[0]?.items[0]?.deliveries, deliveries);
+  const page = sliceBrowserTaskPage(turns, [], 20, 100, byItem);
+  assert.equal(page.tasks.length, 1);
+  assert.deepEqual(page.tasks[0]?.items[0]?.deliveries, deliveries);
+  assert.equal(JSON.stringify(page).includes('"binding"'), false);
+});
