@@ -32,8 +32,10 @@ Server directly nor submit an arbitrary working directory.
 - With ordinary permissions, a turn waiting for approval is cancelled after 10 seconds with no one online;
   with full access, execution approvals can still be handled;
 - Long sessions load page by page, and completed messages render a safe subset of Markdown;
-- After signing in, view Markdown and images inside the project roots; there is no source viewing, download
-  or directory browsing;
+- After signing in, use `/view` to preview Markdown and images inside the configured project roots and
+  `~/preview`, without source viewing or directory browsing;
+- The model can provide a `/deliver?path=...` Markdown link for a checked file copy, up to 25 MiB, which the
+  page displays as a download card; preparation runs after the whole turn completes, and copies last 30 days;
 - Slash commands for compact, rename and rewind; model and permissions live in dropdowns next to the
   composer, and usage sits in a bar at the top;
 - Interface in Chinese or English, following the browser by default; the choice is kept in the browser;
@@ -48,7 +50,7 @@ directly to the network, running Codex and Claude Code in the same project at th
 Phone or computer browser
   -> HTTPS entry point (Tailscale Serve or a public reverse proxy)
   -> Codex Remote on 127.0.0.1:<CODEX_REMOTE_PORT>
-  -> shared upload service on a Unix socket (attachment paths)
+  -> shared upload service on a Unix socket (attachment uploads and delivery copies)
   -> backend queue and SQLite event log
   -> one stdio / JSONL codex app-server worker per active session
 ```
@@ -63,7 +65,7 @@ entry point, not two code bases.
 - npm;
 - The Codex CLI, installed and signed in;
 - `codex app-server --stdio` available;
-- For attachments, the separate [`ai-remote-upload`](https://github.com/lizzyhague/ai-remote-upload)
+- For attachment uploads and file delivery, the separate [`ai-remote-upload`](https://github.com/lizzyhague/ai-remote-upload)
   service running under the same Unix account as this service.
 
 Run the long-lived service as a non-root Unix user that has Codex installed and signed in and can access the
@@ -117,7 +119,7 @@ Generate an access token:
 openssl rand -hex 32
 ```
 
-For attachments, start the separate upload service as described in
+For attachment uploads and file delivery, start the separate upload service as described in
 [`ai-remote-upload`](https://github.com/lizzyhague/ai-remote-upload) first, then start Codex Remote:
 
 ```bash
@@ -177,17 +179,19 @@ restricted permissions and run Codex as a non-root Unix user with clear permissi
 
 The real token and `config/projects.json` are ignored by Git. The repository keeps only example files.
 
-Attachment contents are stored by the separate `ai-remote-upload` service. See that project's deployment
-notes to install it; this repository only configures `AI_REMOTE_UPLOAD_SOCKET`.
+Attachment contents and delivery copies are stored by the separate `ai-remote-upload` service. See that
+project's deployment notes to install it; this repository only configures `AI_REMOTE_UPLOAD_SOCKET`.
 
 ## Data and browser storage
 
 Codex still stores the native sessions and full history. To support background execution, Codex Remote also
 keeps accepted messages, task states, redacted stream events and interruption reasons in the worker state
-store; this log may contain conversation text, public attachment metadata and tool output, so protect it at
-the same level as Codex session data. Attachment bytes are stored by the separate upload service and kept for
-30 days by default. The trash registry is stored separately and kept for 30 days by default. Pin records live
-in `marks.json` next to the trash file by default. App settings (additional developer instructions and
+store. The same Worker SQLite database also keeps delivery metadata, the private download-binding index,
+and pending feedback for the next model input; these records contain no file bytes. This state may contain
+conversation text, public attachment metadata and tool output, so protect it at the same level as Codex
+session data. Attachment bytes are stored by the separate upload service and kept for 30 days by default;
+delivery-copy bytes are retained there for 30 days as well. The trash registry is stored separately and kept
+for 30 days by default. Pin records live in `marks.json` next to the trash file by default. App settings (additional developer instructions and
 new-session defaults) live in `settings.json` in the same private state directory; the backend writes them,
 and they stay out of the repository. An empty string adds no user content. `attachment-index/`, next to the
 worker state store, keeps original attachment names and real local paths for restoring the page display; it

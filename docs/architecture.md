@@ -12,7 +12,7 @@ with the HTTPS entry point as a separate layer.
 
 ```text
 Browser PWA → HTTPS entry point → 127.0.0.1:<CODEX_REMOTE_PORT>
-                                    ├→ ai-remote-upload on a Unix socket (attachments only)
+                                    ├→ ai-remote-upload on a Unix socket (attachment uploads and delivery copies)
                                     ├→ one shared codex app-server --stdio: session list and account quota
                                     └→ one codex app-server --stdio child process per active session
 ```
@@ -21,19 +21,21 @@ Browser PWA → HTTPS entry point → 127.0.0.1:<CODEX_REMOTE_PORT>
 
 | Directory | Responsibility |
 | --- | --- |
-| `src/server` | HTTP and WebSocket entry, cookie authentication, origin checks, static assets, project locks, file viewing |
+| `src/server` | HTTP and WebSocket entry, cookie authentication, origin checks, static assets, project locks, file viewing and authenticated delivery downloads |
 | `src/app-server` | JSONL communication with the Codex App Server, the directory service, tool display |
-| `src/workers` | One worker per session: start, queue, exit, state persistence |
+| `src/workers` | One worker per session: start, queue, exit, delivery preparation and state persistence |
 | `src/sessions` | Session list, history paging, archive and trash |
 | `src/approvals` | Receives approval requests from the App Server and forwards them to the browser |
 | `src/commands` | Slash command catalog and execution |
 | `src/projects` | Project allowlist resolution |
 | `src/settings` | Global backend app settings (developer instructions, new-session default model, reasoning effort and permissions) |
 | `src/shared` | Shared helpers, including interface text the backend sends as keys |
+| `src/deliveries` | Delivery-link processing, file validation, copy preparation and result feedback |
+| `src/security` | Sensitive-file name checks for delivery |
 | `src/shared-upload` | Thin client for the separate `ai-remote-upload` project |
 | `src/platform` | Platform differences (reading available memory and the like) |
 | `src/generated` | Types generated from the Codex CLI protocol, tied to a specific Codex version |
-| `public/` | The frontend PWA: sign-in, project and session navigation, app settings, composing and sending, streaming, Markdown, slash menu |
+| `public/` | The frontend PWA: sign-in, project and session navigation, app settings, composing and sending, streaming, Markdown, delivery download cards, slash menu |
 
 In the app settings at the top of the sidebar, appearance (light, dark or follow the system) and interface
 language (Chinese, English or follow the browser) are kept only in this browser and apply immediately.
@@ -193,6 +195,30 @@ but newer turns follow it, the rewind is refused. After the backend finishes the
 receipt, and the page loads history through the normal session-resume path, so a destructive change is never
 bundled with a whole page of history in one response.
 
+## File deliveries
+
+The model provides an ordinary Markdown link to `/deliver?path=...`, with a URL-encoded absolute file
+path. Deliveries share the allowlisted project roots and `~/preview` with `/view`; preview and download
+links are independent. Only individual regular files up to 25 MiB are accepted. The backend checks
+sensitive names, root boundaries and file identity, and verifies that files stay unchanged while being read.
+
+All assistant segments are prepared together after the entire turn completes, deduplicating paths with a
+limit of 100 unique files. Copies are retained for 30 days by the separate `ai-remote-upload` service.
+Stopping work or shutting down the backend can cancel preparation and mark the batch interrupted.
+The page shows non-interactive preparation cards until results arrive and checks `HEAD` before download.
+
+Worker SQLite persists per-turn, per-message delivery metadata, private download bindings and pending
+next-input feedback separately from transient stream events. History joins public delivery results to the
+corresponding messages within each turn before applying the 512 KiB page budget. Live `message.updated`
+events precede terminal task status, and browser projections omit upload bindings. The next message to
+Codex carries an `[AI_REMOTE_DELIVERY_RESULTS_V1]` platform block with the results; `/compact` leaves
+it pending. Rewind removes records for the discarded turn. Permanent session deletion clears all its
+records, while trash retains download access.
+
+Authenticated `GET` or `HEAD /deliveries/<id>` validates the login cookie and Origin, checks expiry, and
+serves only registered copies with attachment disposition, sandbox, `nosniff`, and `no-store` headers.
+Models use `/deliver` links rather than constructing attachment IDs.
+
 ## Security boundaries
 
 - Listens only on loopback, so even if the entry point fails nothing binds to a public interface; the App Server never binds a port.
@@ -204,4 +230,4 @@ bundled with a whole page of history in one response.
   other host paths in commands, tool output and conversation stay as they are. Raw text of unknown errors from the
   operating system, the App Server and other downstream services goes only to the service log, and the page shows
   a stable explanation.
-- The file viewer reads only Markdown and images inside the allowlisted roots and offers no download or directory browsing.
+- `/view` previews only Markdown and images within the shared allowed roots described above; it offers no directory browsing or arbitrary-file downloads. `/deliveries/<id>` serves only checked delivery copies through authenticated downloads. Private upload bindings stay on the backend.

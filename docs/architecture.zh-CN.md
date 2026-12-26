@@ -10,7 +10,7 @@ Codex Remote 是单用户自托管的 PWA，用来在手机或电脑上控制主
 
 ```text
 浏览器 PWA → HTTPS 入口 → 127.0.0.1:<CODEX_REMOTE_PORT>
-                              ├→ Unix socket 上的 ai-remote-upload（仅附件）
+                              ├→ Unix socket 上的 ai-remote-upload（附件上传与文件交付副本）
                               ├→ 一个共享的 codex app-server --stdio：会话列表与账号额度
                               └→ 每个活动会话一个 codex app-server --stdio 子进程
 ```
@@ -19,19 +19,21 @@ Codex Remote 是单用户自托管的 PWA，用来在手机或电脑上控制主
 
 | 目录 | 负责什么 |
 | --- | --- |
-| `src/server` | HTTP 与 WebSocket 入口、cookie 鉴权、Origin 校验、静态资源、项目锁、文件查看 |
+| `src/server` | HTTP 与 WebSocket 入口、cookie 鉴权、Origin 校验、静态资源、项目锁、文件查看与交付鉴权下载 |
 | `src/app-server` | 与 Codex App Server 的 JSONL 通信、目录服务、工具展示 |
-| `src/workers` | 每个会话一个 Worker：启动、排队、退出、状态持久化 |
+| `src/workers` | 每个会话一个 Worker：启动、排队、退出、交付准备与状态持久化 |
 | `src/sessions` | 会话列表、历史分页、归档与回收站 |
 | `src/approvals` | 接收 App Server 的审批请求并转给浏览器 |
 | `src/commands` | 斜杠命令目录与执行 |
 | `src/projects` | 项目白名单解析 |
 | `src/settings` | 后端全局应用设置（Developer 指令、新会话默认模型、思考强度与权限） |
 | `src/shared` | 共用工具，包括后端以编号发送的界面文字 |
+| `src/deliveries` | 交付链接处理、文件核对、副本准备与结果回告 |
+| `src/security` | 交付使用的敏感文件名检查 |
 | `src/shared-upload` | 独立项目 `ai-remote-upload` 的薄客户端 |
 | `src/platform` | 平台差异（可用内存读取等） |
 | `src/generated` | 由 Codex CLI 协议生成的类型，与具体 Codex 版本绑定 |
-| `public/` | 前端 PWA：登录、项目与会话导航、应用设置、编辑发送、流式显示、Markdown、斜杠菜单 |
+| `public/` | 前端 PWA：登录、项目与会话导航、应用设置、编辑发送、流式显示、Markdown、交付下载卡片、斜杠菜单 |
 
 侧栏顶部的应用设置里，外观（浅色、深色或跟随系统）和界面语言（中文、English 或跟随浏览器）只保存在
 这台浏览器，切换后立即生效。界面文字集中在 `public/strings.js`；后端发给页面的提示、报错和命令结果
@@ -156,6 +158,28 @@ WebSocket 一旦关闭，后端立即撤销这台浏览器的在线登记和会�
 页面再走正常的会话恢复链路载入历史，因此不会把破坏性修改和整段历史分页绑在同一次响应
 里。
 
+## 文件交付
+
+模型通过普通 Markdown 链接 `/deliver?path=...` 提供文件，`path` 为 URL 编码后的绝对路径。
+交付与 `/view` 共用白名单项目根目录和 `~/preview`，预览与下载链接彼此独立。只接受单个
+不超过 25 MiB 的普通文件；后端检查敏感文件名、目录边界、文件身份，并核对读取期间文件
+未变。
+
+整轮完成后统一处理所有助手段落，按路径去重，每轮最多 100 个不同文件。副本由独立的
+`ai-remote-upload` 服务保留 30 天。停止任务或关闭后端可中止准备，并把整批标记为中断。
+结果到达前，页面显示不可点击的准备态卡片，下载前先发 `HEAD` 校验。
+
+Worker SQLite 持久保存按轮次和消息关联的交付元数据、私有下载绑定，以及待随下一条输入
+发送的回告，与临时流事件分开保存。历史将公开交付结果拼回每轮对应消息后，再计算
+512 KiB 分页预算。实时 `message.updated` 在任务终态之前发出，浏览器投影不含上传绑定。
+下一条发给 Codex 的消息通过 `[AI_REMOTE_DELIVERY_RESULTS_V1]` 平台块附带结果；
+`/compact` 保留待回告。回退清理被移除轮次的记录，永久删除会话时清理该会话全部记录，
+回收站会话仍可下载。
+
+实际下载使用需要登录的 `GET` 或 `HEAD /deliveries/<id>`，校验登录 Cookie、Origin 与
+有效期，只提供已登记的副本，带附件下载、sandbox、`nosniff` 与 `no-store` 响应头。模型
+只提供 `/deliver` 链接，不自行构造附件 ID。
+
 ## 安全边界
 
 - 只监听回环，入口挂掉也不会绑到公网网卡；App Server 从不绑定端口。
@@ -165,4 +189,5 @@ WebSocket 一旦关闭，后端立即撤销这台浏览器的在线登记和会�
 - 已知附件的内部存储路径在浏览器显示副本中替换为附件名；命令、工具输出和对话中的
   其他主机路径保持原文。操作系统、App Server 和其他下游的未知错误原文只写服务日志，
   页面只显示稳定说明。
-- 文件查看器只读白名单根目录内的 Markdown 和图片，不提供下载或目录浏览。
+- `/view` 只预览前述共用允许目录中的 Markdown 和图片，不提供目录浏览或任意文件下载。
+  `/deliveries/<id>` 只提供已核对交付副本的鉴权下载；私有上传绑定留在后端。

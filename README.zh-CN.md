@@ -27,7 +27,9 @@ SSH 逐键输入延迟的影响。
 - Worker 完成队列后立即退出并释放该会话的 writer，不依赖浏览器连接生命周期；
 - 普通权限离线等待 10 秒后会取消需要审批的整轮，Full access 可继续处理执行审批；
 - 长会话分页加载，完成消息渲染安全的 Markdown 子集；
-- 在登录后查看项目根目录内的 Markdown 和图片，不提供源码查看、下载或目录浏览；
+- 登录后通过 `/view` 预览配置的项目根目录及 `~/preview` 内的 Markdown 和图片，不提供源码查看或目录浏览；
+- 模型可通过普通 Markdown 链接 `/deliver?path=...` 提供不超过 25 MiB 的受检文件副本，页面显示为
+  下载卡片；副本在整轮完成后准备，保留 30 天；
 - 提供压缩、重命名、回退等斜杠命令；模型和权限由输入框旁的下拉承担，用量在顶部常驻信息条；
 - 界面提供中文和英文，默认跟随浏览器，选择保存在浏览器里；
 - 可安装为 PWA；联网时普通刷新即可加载新版外壳。
@@ -41,7 +43,7 @@ Codex/Claude Code 在同一项目中并行执行。
 手机或电脑浏览器
   -> HTTPS 入口（Tailscale Serve 或公网反向代理）
   -> 127.0.0.1:<CODEX_REMOTE_PORT> 上的 Codex Remote
-  -> Unix socket 上的共享上传服务（附件路径）
+  -> Unix socket 上的共享上传服务（附件上传与文件交付副本）
   -> 后端队列与 SQLite 事件日志
   -> 每个活动会话独立的 stdio / JSONL codex app-server Worker
 ```
@@ -55,7 +57,7 @@ Codex/Claude Code 在同一项目中并行执行。
 - npm；
 - 已安装并登录 Codex CLI；
 - `codex app-server --stdio` 可用；
-- 使用附件时，需要与本服务同一 Unix 账号运行的独立 [`ai-remote-upload`](https://github.com/lizzyhague/ai-remote-upload) 服务。
+- 使用附件上传与文件交付时，需要与本服务同一 Unix 账号运行的独立 [`ai-remote-upload`](https://github.com/lizzyhague/ai-remote-upload) 服务。
 
 常驻服务应以已经安装并登录 Codex、且能访问允许项目的非 root Unix 用户运行。部署者
 可以使用现有用户，也可以为服务准备独立用户；仓库不假定固定账户、HOME 或安装路径。
@@ -104,7 +106,7 @@ cp config/projects.example.json config/projects.json
 openssl rand -hex 32
 ```
 
-使用附件时，先按 [`ai-remote-upload`](https://github.com/lizzyhague/ai-remote-upload) 的说明启动独立上传服务，再启动 Codex Remote：
+使用附件上传与文件交付时，先按 [`ai-remote-upload`](https://github.com/lizzyhague/ai-remote-upload) 的说明启动独立上传服务，再启动 Codex Remote：
 
 ```bash
 CODEX_REMOTE_TOKEN="粘贴刚生成的令牌" \
@@ -163,15 +165,17 @@ Codex 运行在权限边界明确的非 root Unix 用户下。
 
 真实令牌和 `config/projects.json` 都已被 Git 忽略。仓库只保存示例文件。
 
-附件本体由独立的 `ai-remote-upload` 服务保存。安装见该项目的部署说明；本仓库只配置
+附件本体与文件交付副本由独立的 `ai-remote-upload` 服务保存。安装见该项目的部署说明；本仓库只配置
 `AI_REMOTE_UPLOAD_SOCKET`。
 
 ## 数据与浏览器存储
 
 Codex 仍负责保存原生会话和完整历史。为了支持后台执行，Codex Remote 还会在 Worker
-状态库中保存已接受消息、任务状态、脱敏后的流事件和中断原因；这份日志可能包含对话
-正文、附件公开元数据和工具输出，应按与 Codex 会话数据相同的敏感级别保护。附件
-字节由独立上传服务保存，默认仍保留 30 天。回收站登记仍单独保存，默认保留 30 天。
+状态库中保存已接受消息、任务状态、脱敏后的流事件和中断原因。同一 Worker SQLite 库还保存
+交付元数据、私有下载绑定索引与待随下一条模型输入发送的回告，这些记录不含文件字节。
+这些状态可能包含对话正文、附件公开元数据和工具输出，应按与 Codex 会话数据相同的
+敏感级别保护。附件字节由独立上传服务保存，默认仍保留 30 天；交付副本字节也由该服务
+保留 30 天。回收站登记仍单独保存，默认保留 30 天。
 钉住记录默认保存在回收站文件同目录的 `marks.json`。应用设置（当前是附加 Developer
 指令）保存在同一私有状态目录的 `settings.json`，由后端写入，不进仓库。空字符串表示
 不追加用户内容。Worker 状态库同目录下的 `attachment-index/` 保存附件原名与本机真实路径，
