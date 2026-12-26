@@ -83,6 +83,7 @@ test("serves health and requires a cookie before the WebSocket upgrade", async (
     assert.equal(worker.headers.get("service-worker-allowed"), "/");
 
     for (const asset of [
+      "/delivery-card.js",
       "/boot.js",
       "/theme.js",
       "/strings.js",
@@ -741,6 +742,7 @@ const WEB_FILES = {
   "app.js": 'import "./markdown.js"; window.__PWA_MARK__ = "A";',
   "confirm-dialog.js": "// confirm dialog",
   "markdown.js": "// dependency-A",
+  "delivery-card.js": "// delivery card",
   "styles.css": "body { color: red }",
   "viewer.js": 'import "./markdown.js";',
   "viewer.css": ".file-viewer {}",

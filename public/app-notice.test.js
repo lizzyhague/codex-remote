@@ -43,6 +43,7 @@ function eventHarness() {
     updateControls() {},
     appendAssistantDelta() {},
     completeAssistant() {},
+    clearPendingDeliveryItems() {},
     showThinking: () => thinking.push("show"),
     sealAssistantStreams() {},
     startTool() {},

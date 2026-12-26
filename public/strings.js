@@ -3,6 +3,22 @@
  * so a missing translation is easy to spot. {name} placeholders are filled in by codexRemoteI18n.t.
  */
 window.codexRemoteStrings = {
+  "delivery.preparing": { zh: "正在准备交付……", en: "Preparing delivery…" },
+  "delivery.until": { zh: "可下载至 {date}", en: "Available until {date}" },
+  "delivery.expired": { zh: "已过期 · 副本只保留 30 天", en: "Expired \u00b7 Copies are kept for 30 days" },
+  "delivery.download": { zh: "下载", en: "Download" },
+  "delivery.downloadFile": { zh: "下载 {name}", en: "Download {name}" },
+  "delivery.downloadFailed": { zh: "暂时无法下载，请稍后再试。", en: "Download unavailable. Please try again later." },
+  "delivery.failure.interrupted": { zh: "回复中断，未交付", en: "Reply interrupted; not delivered" },
+  "delivery.failure.too_many": { zh: "未交付：一条回复最多交付 100 个文件", en: "Not delivered: limit of 100 files per reply" },
+  "delivery.failure.invalid_path": { zh: "未交付：需要绝对文件路径", en: "Not delivered: an absolute file path is required" },
+  "delivery.failure.outside_root": { zh: "未交付：文件不在可交付范围内", en: "Not delivered: file is outside the allowed delivery directories" },
+  "delivery.failure.not_file": { zh: "未交付：只支持单个普通文件", en: "Not delivered: only individual regular files are supported" },
+  "delivery.failure.sensitive_file": { zh: "未交付：文件名命中敏感文件规则", en: "Not delivered: sensitive file name" },
+  "delivery.failure.too_large": { zh: "未交付：超过 25 MiB 上限", en: "Not delivered: exceeds the 25 MiB limit" },
+  "delivery.failure.file_changed": { zh: "未交付：保存时文件被修改", en: "Not delivered: file changed while being saved" },
+  "delivery.failure.unavailable": { zh: "未交付：文件不存在或无法读取", en: "Not delivered: file is missing or cannot be read" },
+  "delivery.failure.upload_failed": { zh: "未交付：副本保存失败", en: "Not delivered: could not save the copy" },
   "login.tokenLabel": { zh: "访问令牌", en: "Access token" },
   "login.tokenHint": { zh: "（登录状态存于浏览器）", en: " (sign-in is kept in this browser)" },
   "login.connect": { zh: "连接", en: "Connect" },

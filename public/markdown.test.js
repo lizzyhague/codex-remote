@@ -115,6 +115,7 @@ function createRecordingDocument(clipboard, setTimeout) {
     children: [],
     className: "",
     dataset: {},
+    style: {},
     listeners: {},
     textContent: "",
     append(...children) {
@@ -125,6 +126,15 @@ function createRecordingDocument(clipboard, setTimeout) {
     },
     setAttribute(name, value) {
       this.attributes[name] = String(value);
+    },
+    querySelectorAll(selector) {
+      const matches = [];
+      const walk = (node) => {
+        if (selector === `.${node.className}`) matches.push(node);
+        for (const child of node.children ?? []) walk(child);
+      };
+      for (const child of this.children) walk(child);
+      return matches;
     },
     addEventListener(type, listener) {
       this.listeners[type] = listener;
@@ -146,3 +156,51 @@ function createRecordingDocument(clipboard, setTimeout) {
   };
   return ownerDocument;
 }
+
+test("replaces matching delivery links across blocks and nested formatting, preserving code and images", () => {
+  const doc = createRecordingDocument({}, () => 1);
+  const delivery = { path: "/example/report.txt", name: "report.txt", status: "failed", reason: "unavailable" };
+  const link = "[report](/deliver?path=%2Fexample%2Freport.txt)";
+  const source = [link, `# ${link}`, `> ${link}`, `- ${link}`, `**${link}**`, `*${link}*`,
+    `| ${link} | other |\n| --- | --- |\n| ${link} | text |`,
+    `\`${link}\``, `\`\`\`\n${link}\n\`\`\``, `![image](/deliver?path=%2Fexample%2Freport.txt)`,
+    "[other](/deliver?path=%2Fother)",
+  ].join("\n\n");
+  const root = renderMarkdown(source, doc, [delivery]);
+  assert.equal(root.querySelectorAll(".delivery-card").length, 8);
+  assert.equal(root.querySelectorAll(".markdown-image-link").length, 1);
+  assert.equal(root.querySelectorAll(".markdown-code-block").length, 1);
+  for (const values of [[], [{ ...delivery, path: "/different" }]]) {
+    const plain = renderMarkdown(link, doc, values);
+    assert.equal(plain.querySelectorAll(".delivery-card").length, 0);
+    assert.equal(plain.children[0].children[0].tagName, "A");
+    assert.equal(plain.children[0].children[0].href, "/deliver?path=%2Fexample%2Freport.txt");
+  }
+});
+
+test("active-turn delivery markers become non-clickable pending cards across markdown blocks", () => {
+  const doc = createRecordingDocument({}, () => 1);
+  const link = "[report](/deliver?path=%2Fexample%2F%E6%8A%A5%E5%91%8A.pdf)";
+  const source = [link, `> ${link}`, `- ${link}`, `**${link}**`, `*${link}*`,
+    `| file |\n| --- |\n| ${link} |`].join("\n\n");
+  const root = renderMarkdown(source, doc, [], { pendingDeliveries: true });
+  const cards = root.querySelectorAll(".delivery-card");
+  assert.equal(cards.length, 6);
+  for (const card of cards) {
+    assert.equal(card.dataset.state, "pending");
+    assert.equal(card.querySelectorAll(".delivery-name")[0].textContent, "报告.pdf");
+    assert.equal(card.querySelectorAll(".delivery-download").length, 0);
+  }
+  const tags = (node) => [node.tagName, ...(node.children ?? []).flatMap(tags)];
+  assert.equal(tags(root).includes("A"), false);
+  const available = { path: "/example/报告.pdf", name: "报告.pdf", status: "available",
+    attachmentId: "id", size: 10, expiresAtMs: Date.UTC(2030, 1, 1) };
+  assert.equal(renderMarkdown(link, doc, [available], { pendingDeliveries: true })
+    .querySelectorAll(".delivery-card")[0].dataset.state, "available");
+  assert.equal(renderMarkdown("[label](/deliver?path=)", doc, [], { pendingDeliveries: true })
+    .querySelectorAll(".delivery-name")[0].textContent, "label");
+  assert.equal(renderMarkdown(link, doc).querySelectorAll(".delivery-card").length, 0);
+  const code = renderMarkdown(`\`${link}\`\n\n\`\`\`\n${link}\n\`\`\`\n\n![image](/deliver?path=/example/a.pdf)`,
+    doc, [], { pendingDeliveries: true });
+  assert.equal(code.querySelectorAll(".delivery-card").length, 0);
+});

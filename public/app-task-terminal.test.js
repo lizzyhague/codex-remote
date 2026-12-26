@@ -51,6 +51,7 @@ function harness() {
   const scheduledStreams = [];
   const state = { assistantStreams: new Map(), commands: new Map() };
   const context = vm.createContext({
+    document: {},
     state,
     renderMarkdown: (text) => ({ markdown: text }),
     cancelAnimationFrame: (frame) => cancelledFrames.push(frame),

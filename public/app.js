@@ -1,3 +1,4 @@
+import { relabelDeliveryCards } from "./delivery-card.js";
 import { renderMarkdown, sanitizeHref } from "./markdown.js";
 import { createConfirmDialog } from "./confirm-dialog.js";
 import { createNoticeController } from "./notice.js";
@@ -283,6 +284,8 @@ const state = {
   pendingRequests: new Map(),
   pendingUserMessages: [],
   assistantStreams: new Map(),
+  assistantMessages: new Map(),
+  pendingDeliveryItems: new Set(),
   commands: new Map(),
 };
 const noticeController = createNoticeController({
@@ -1284,9 +1287,13 @@ function applyOpenedSession(opened, { preserveAttachments = false, retryDeferred
   renderSessionList();
   updateConversationTitle();
   closeMobileSidebar();
+  const activeDeliveryTurnId = opened.activeTaskId
+    ? (opened.replayEvents ?? []).findLast((event) => event.taskId === opened.activeTaskId && typeof event.nativeTurnId === "string")?.nativeTurnId
+    : null;
   renderHistory(
     Array.isArray(opened.tasks) ? opened.tasks : [],
     opened.hasOlder === true,
+    activeDeliveryTurnId,
   );
   for (const event of Array.isArray(opened.replayEvents) ? opened.replayEvents : []) {
     handleServerEvent(event, true);
@@ -1793,7 +1800,7 @@ function syncSidebarState() {
 
 window.addEventListener("resize", syncSidebarState);
 
-function renderHistory(tasks, hasOlder) {
+function renderHistory(tasks, hasOlder, activeDeliveryTurnId = null) {
   clearTimeline();
   elements.loadOlderButton.disabled = false;
   elements.loadOlderButton.textContent = t("timeline.loadOlder");
@@ -1803,7 +1810,7 @@ function renderHistory(tasks, hasOlder) {
   state.rewindAttachments = rewind.attachments;
   elements.timeline.append(elements.historyLoader);
   elements.historyLoader.hidden = !hasOlder;
-  const rendered = renderTasks(tasks);
+  const rendered = renderTasks(tasks, { activeDeliveryTurnId });
 
   if (rendered === 0 && !hasOlder) {
     showEmpty("empty.newSession");
@@ -1812,12 +1819,13 @@ function renderHistory(tasks, hasOlder) {
   }
 }
 
-function renderTasks(tasks) {
+function renderTasks(tasks, { pendingDeliveries = true, activeDeliveryTurnId = null } = {}) {
   let rendered = 0;
   for (const task of tasks) {
     for (const item of Array.isArray(task.items) ? task.items : []) {
       if (item.type === "message") {
-        addMessage(item.role, item.text, item.id, false, publicAttachments(item.attachments));
+        addMessage(item.role, item.text, item.id, false, publicAttachments(item.attachments), task.id, item.deliveries,
+          item.role === "assistant" && pendingDeliveries && (task.status === "inProgress" || task.id === activeDeliveryTurnId) && item.deliveries === undefined);
         rendered += 1;
       }
     }
@@ -1870,7 +1878,7 @@ async function loadOlderHistory() {
     if (!valid()) return;
     preserveHistoryPosition(() => {
       const existingNodes = new Set(elements.timeline.children);
-      renderTasks(Array.isArray(data?.tasks) ? data.tasks : []);
+      renderTasks(Array.isArray(data?.tasks) ? data.tasks : [], { pendingDeliveries: false });
       const addedNodes = [...elements.timeline.children]
         .filter((node) => !existingNodes.has(node));
       let anchor = elements.historyLoader;
@@ -2317,6 +2325,9 @@ function handleServerEvent(event, replay = false) {
       hideThinking();
       completeAssistant(event.itemId, event.text || "", event.taskId);
       break;
+    case "message.updated":
+      updateDeliveryMessage(event);
+      break;
     case "tool.started":
       sealAssistantStreams(event.taskId);
       hideThinking();
@@ -2335,6 +2346,7 @@ function handleServerEvent(event, replay = false) {
       clearNotice(taskNoticeKey("retry", event.taskId || event.sessionId));
       clearNotice(taskNoticeKey("control", event.sessionId));
       finalizeTaskProjection(event.taskId, event.status);
+      clearPendingDeliveryItems();
       {
         const pendingIndex = state.pendingUserMessages.findIndex((pending) =>
           pending.taskId === event.taskId
@@ -2396,7 +2408,7 @@ function handleLoadingSessionEvent(event, replay) {
     state.controlsTask = true;
   } else if (
     event.type === "task.started" || event.type === "message.user" ||
-    event.type === "message.delta" || event.type === "message.completed" ||
+    event.type === "message.delta" || event.type === "message.completed" || event.type === "message.updated" ||
     event.type === "tool.started" || event.type === "tool.output.delta" ||
     event.type === "tool.completed" || event.type === "approval.requested" ||
     event.type === "interaction.requested"
@@ -2426,7 +2438,7 @@ function handleLoadingSessionEvent(event, replay) {
 function isTaskProgressEvent(type) {
   return type === "task.queued" || type === "task.starting" || type === "task.started" ||
     type === "message.user" ||
-    type === "message.delta" || type === "message.completed" || type === "tool.started" ||
+    type === "message.delta" || type === "message.completed" || type === "message.updated" || type === "tool.started" ||
     type === "tool.output.delta" || type === "tool.completed";
 }
 
@@ -2457,8 +2469,12 @@ function setCurrentSessionState(sessionState) {
   renderSessionList();
 }
 
-function addMessage(role, text, id, buffered, attachments = [], taskId = null) {
+function addMessage(role, text, id, buffered, attachments = [], taskId = null, deliveries,
+  pendingDeliveries = role === "assistant" && Boolean(state.running) && deliveries === undefined) {
   hideEmpty();
+  const previousDeliveries = state.assistantMessages?.get(id)?.deliveries;
+  deliveries ??= previousDeliveries;
+  if (deliveries !== undefined) pendingDeliveries = false;
   const article = document.createElement("article");
   article.className = `message ${role}`;
   article.dataset.itemId = id;
@@ -2467,7 +2483,7 @@ function addMessage(role, text, id, buffered, attachments = [], taskId = null) {
     textElement = document.createElement("pre");
     article.append(textElement);
   } else {
-    if (text || attachments.length === 0) article.append(renderMarkdown(text));
+    if (text || attachments.length === 0) article.append(renderMarkdown(text, document, deliveries, { pendingDeliveries }));
     if (attachments.length > 0) article.append(renderMessageAttachments(attachments));
   }
   elements.timeline.append(article);
@@ -2483,9 +2499,45 @@ function addMessage(role, text, id, buffered, attachments = [], taskId = null) {
       frame: null,
       taskId,
       taskTerminal: false,
+      deliveries, pendingDeliveries,
     });
   }
+  if (role === "assistant") {
+    (state.assistantMessages ??= new Map()).set(id, buffered ? state.assistantStreams.get(id)
+      : { element: article, target: text, deliveries, pendingDeliveries, markdownRendered: true, taskId });
+    if (pendingDeliveries) (state.pendingDeliveryItems ??= new Set()).add(id);
+  }
   return article;
+}
+
+/** Update metadata without replacing the assistant's original text or its in-progress animation. */
+function updateDeliveryMessage(event) {
+  if (typeof event.itemId !== "string" || !Array.isArray(event.deliveries)) return;
+  const message = state.assistantMessages?.get(event.itemId) ?? state.assistantStreams.get(event.itemId);
+  state.pendingDeliveryItems?.delete(event.itemId);
+  if (!message) {
+    (state.assistantMessages ??= new Map()).set(event.itemId, { deliveries: event.deliveries });
+    return;
+  }
+  message.deliveries = event.deliveries;
+  message.pendingDeliveries = false;
+  if (!message.markdownRendered) return;
+  const stickToBottom = isNearBottom();
+  message.element.replaceChildren(renderMarkdown(message.target, document, message.deliveries));
+  if (stickToBottom) scrollToBottom(false);
+}
+
+function clearPendingDeliveryItems() {
+  if (!state.pendingDeliveryItems?.size) return;
+  const stickToBottom = isNearBottom();
+  for (const id of state.pendingDeliveryItems) {
+    const message = state.assistantMessages?.get(id) ?? state.assistantStreams.get(id);
+    if (!message) continue;
+    message.pendingDeliveries = false;
+    if (message.markdownRendered) message.element.replaceChildren(renderMarkdown(message.target, document, message.deliveries));
+  }
+  state.pendingDeliveryItems.clear();
+  if (stickToBottom) scrollToBottom(false);
 }
 
 /** Displays attachment names verbatim in text nodes; newlines and control characters cannot become Markdown or another attachment. */
@@ -2593,7 +2645,7 @@ function finishAssistantStream(stream) {
   stream.completed = true;
   stream.shown = stream.target;
   stream.element.classList.remove("pending");
-  stream.element.replaceChildren(renderMarkdown(stream.target));
+  stream.element.replaceChildren(renderMarkdown(stream.target, document, stream.deliveries, { pendingDeliveries: stream.pendingDeliveries }));
   stream.markdownRendered = true;
   if (stickToBottom) scrollToBottom(false);
 }
@@ -2610,7 +2662,7 @@ function animateAssistant(stream) {
   if (stream.markdownRendered) {
     const stickToBottom = isNearBottom();
     stream.shown = stream.target;
-    stream.element.replaceChildren(renderMarkdown(stream.target));
+    stream.element.replaceChildren(renderMarkdown(stream.target, document, stream.deliveries, { pendingDeliveries: stream.pendingDeliveries }));
     if (stream.completed) stream.element.classList.remove("pending");
     if (stickToBottom) scrollToBottom(false);
     return;
@@ -2621,7 +2673,7 @@ function animateAssistant(stream) {
       const stickToBottom = isNearBottom();
       stream.element.classList.remove("pending");
       if (!stream.markdownRendered) {
-        stream.element.replaceChildren(renderMarkdown(stream.target));
+        stream.element.replaceChildren(renderMarkdown(stream.target, document, stream.deliveries, { pendingDeliveries: stream.pendingDeliveries }));
         stream.markdownRendered = true;
         if (stickToBottom) scrollToBottom(false);
       }
@@ -3747,6 +3799,8 @@ function clearTimeline() {
     if (stream.frame !== null) cancelAnimationFrame(stream.frame);
   }
   state.assistantStreams.clear();
+  state.assistantMessages?.clear();
+  state.pendingDeliveryItems?.clear();
   state.commands.clear();
   state.pendingUserMessages.length = 0;
   state.rewindTargetTurnId = null;
@@ -3868,6 +3922,7 @@ function labelScriptedText() {
  * its language; new content, and a session opened again, use the new one.
  */
 function relabelInterface() {
+  relabelDeliveryCards(elements.timeline);
   for (const element of document.querySelectorAll("[data-text-key]")) {
     element.textContent = t(element.dataset.textKey);
   }
