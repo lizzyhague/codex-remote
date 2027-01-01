@@ -96,3 +96,18 @@ test("a replacement settles the previous prompt as cancelled", async () => {
   h.dialog.close("confirm");
   assert.equal(await second, true);
 });
+
+test("a delayed close event from a prior dialog does not cancel a reopened prompt", async () => {
+  const h = harness();
+  const first = h.controller.show("第一个");
+  // Simulate native dialog.close("") toggling open=false synchronously while queueing the close event.
+  h.dialog.open = false;
+  h.dialog.returnValue = "";
+  const second = h.controller.show("第二个");
+  assert.equal(await first, false);
+  // Stale close event from the first dialog arrives after the second dialog is already open.
+  h.dialog.emit("close");
+  assert.equal(h.dialog.open, true);
+  h.dialog.close("confirm");
+  assert.equal(await second, true);
+});

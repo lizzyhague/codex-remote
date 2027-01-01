@@ -11,6 +11,8 @@ export class SlashCommandMenu {
     this._element = options.element;
     this._button = options.button ?? null;
     this._request = options.request;
+    this._confirm = options.confirm ?? ((message) => globalThis.confirm?.(message) ?? true);
+    this._context = options.context ?? null;
     this._onResult = options.onResult;
     this._onError = options.onError;
     this._onBusy = options.onBusy;
@@ -122,7 +124,7 @@ export class SlashCommandMenu {
       this.close();
       return true;
     }
-    if (command.action === "confirm" && !confirmCommand(command)) {
+    if (command.action === "confirm" && !(await this._confirmBeforeExecute(command))) {
       return true;
     }
     await this._execute(command, null, argument);
@@ -171,8 +173,36 @@ export class SlashCommandMenu {
       this.close();
       return;
     }
-    if (command.action === "confirm" && !confirmCommand(command)) return;
-    await this._execute(command, null, null);
+    const fromButton = this._fromButton;
+    const clearInput = !fromButton;
+    if (command.action === "confirm" && !(await this._confirmBeforeExecute(command, { restoreButtonFocus: fromButton }))) {
+      return;
+    }
+    await this._execute(command, null, null, clearInput);
+  }
+
+  async _confirmBeforeExecute(command, { restoreButtonFocus = false } = {}) {
+    const before = this._context?.();
+    if (before?.blocked) return false;
+    this.close();
+    const confirmed = await this._confirmCommand(command);
+    if (!confirmed) {
+      const target = restoreButtonFocus && this._button && !this._button.disabled ? this._button : this._input;
+      if (target && !target.disabled) target.focus();
+      return false;
+    }
+    const after = this._context?.();
+    if (this._busy || after?.blocked ||
+        (before && (after?.projectId !== before.projectId || after?.sessionId !== before.sessionId))) {
+      return false;
+    }
+    return true;
+  }
+
+  async _confirmCommand(command) {
+    const message = localize(command.confirmation) || t("slash.confirm", { name: command.name });
+    const title = localize(command.title) || t("confirm.title");
+    return Boolean(await this._confirm(message, { title }));
   }
 
   async _execute(command, option, argument, clearInput = !this._fromButton) {
@@ -255,9 +285,4 @@ function commandButton(label, description) {
   detail.textContent = description;
   button.append(name, detail);
   return button;
-}
-
-function confirmCommand(command) {
-  const message = localize(command.confirmation) || t("slash.confirm", { name: command.name });
-  return window.confirm(message);
 }

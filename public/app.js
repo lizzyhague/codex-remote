@@ -331,6 +331,16 @@ const slashCommandOptions = {
   element: elements.slashMenu,
   button: elements.commandMenuButton,
   request: requestSlashCommand,
+  confirm: (message, options = {}) => confirmDialogController.show(message, {
+    danger: true,
+    ...options,
+    title: options?.title || t("confirm.title"),
+  }),
+  context: () => ({
+    projectId: state.projectId,
+    sessionId: state.sessionId,
+    blocked: !state.authenticated || !state.connectionReady || state.running || state.commandBusy,
+  }),
   onResult: (result) => { addCommandResult(result); void refreshPickerLabels(); },
   onRename: openRenameDialog,
   actions: [
@@ -4677,8 +4687,18 @@ async function openComposerPicker(command) {
     composerPickers[kind].label.textContent = localize(selected?.label) || t("composer.default");
     const choose = async (item, argument = null) => {
       if (state.projectId !== projectId || state.sessionId !== sessionId || trigger.disabled) return;
-      if (item.danger && !window.confirm(t("composer.fullAccessConfirm"))) return;
       closeComposerPicker();
+      if (item.danger) {
+        const confirmed = await confirmDialogController.show(t("composer.fullAccessConfirm"), {
+          title: t("composer.permissionMode"),
+          danger: true,
+        });
+        if (!confirmed || state.projectId !== projectId || state.sessionId !== sessionId ||
+            trigger.disabled || state.commandBusy) {
+          if (!confirmed && !trigger.disabled) trigger.focus();
+          return;
+        }
+      }
       state.commandBusy = true;
       updateControls();
       try {

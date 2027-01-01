@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-globalThis.window = { confirm: () => true };
+globalThis.window = {};
 const { SlashCommandMenu } = await import("./slash-menu.js");
 
 class FakeElement {
@@ -90,19 +90,25 @@ function keyEvent(type, key) {
   };
 }
 
-function setup() {
+function setup(options = {}) {
   const calls = [];
   const errors = [];
   const renamed = [];
+  const confirms = [];
   const input = { value: "草稿", focus() {} };
   const menu = new SlashCommandMenu({
     input, element: { hidden: true, replaceChildren() {} },
+    confirm: async (message, confirmOptions) => {
+      confirms.push({ message, options: confirmOptions });
+      return options.confirm ? options.confirm(message, confirmOptions) : true;
+    },
+    context: options.context,
     request: async (type, args) => {
       calls.push({ type, args });
       return type === "commands.list" ? { commands: [
         { name: "rename", action: "argument" },
-        { name: "compact", action: "confirm" },
-        { name: "rewind", action: "confirm" },
+        { name: "compact", title: "压缩会话", confirmation: "确认压缩？", action: "confirm" },
+        { name: "rewind", title: "回退一轮", confirmation: "确认回退？", action: "confirm" },
         { name: "model", action: "options" },
         { name: "permissions", action: "options" },
       ] } : {};
@@ -110,13 +116,14 @@ function setup() {
     onResult() {}, onError: error => errors.push(error), onBusy() {}, onInputChanged() {},
     onRename: title => renamed.push(title),
   });
-  return { menu, input, calls, errors, renamed };
+  return { menu, input, calls, errors, renamed, confirms };
 }
 
-function domSetup() {
+function domSetup(options = {}) {
   const document = new FakeDocument();
   globalThis.document = document;
   const calls = [];
+  const confirms = [];
   const input = document.createElement("textarea");
   input.value = "草稿";
   const element = document.createElement("div");
@@ -127,12 +134,17 @@ function domSetup() {
     input,
     element,
     button,
+    confirm: async (message, confirmOptions) => {
+      confirms.push({ message, options: confirmOptions });
+      return options.confirm ? options.confirm(message, confirmOptions) : true;
+    },
+    context: options.context,
     request: async (type, args) => {
       calls.push({ type, args });
       return type === "commands.list" ? { commands: [
         { name: "rename", action: "argument", description: "重命名" },
-        { name: "compact", action: "confirm", description: "压缩" },
-        { name: "rewind", action: "confirm", description: "回退" },
+        { name: "compact", title: "压缩会话", confirmation: "确认压缩？", action: "confirm", description: "压缩" },
+        { name: "rewind", title: "回退一轮", confirmation: "确认回退？", action: "confirm", description: "回退" },
       ] } : {};
     },
     onResult() {},
@@ -141,7 +153,7 @@ function domSetup() {
     onInputChanged() {},
   });
   button.addEventListener("click", () => menu.toggleAll());
-  return { document, input, element, button, menu, calls };
+  return { document, input, element, button, menu, calls, confirms };
 }
 
 test("commands with their own control are unavailable while the rest are retained", async () => {
@@ -248,4 +260,73 @@ test("typed slash keeps textarea focus and its Arrow and Enter path", async () =
   assert.equal(input.value, "");
   assert.equal(document.activeElement, input);
   assert.equal(calls.at(-1).args.command, "compact");
+});
+
+test("confirm commands use async confirm dialog and abort when cancelled or session changes", async () => {
+  const cancelled = setup({ confirm: async () => false });
+  await cancelled.menu.load();
+  cancelled.input.value = "/compact";
+  assert.equal(await cancelled.menu.submit("/compact"), true);
+  assert.deepEqual(cancelled.confirms, [{ message: "确认压缩？", options: { title: "压缩会话" } }]);
+  assert.equal(cancelled.calls.filter(call => call.type === "command.run").length, 0);
+  assert.equal(cancelled.input.value, "/compact");
+
+  let activeSessionId = "session-1";
+  let resolveConfirm;
+  const switched = domSetup({
+    confirm: () => new Promise((resolve) => { resolveConfirm = resolve; }),
+    context: () => ({ projectId: "project-1", sessionId: activeSessionId, blocked: false }),
+  });
+  await switched.menu.load();
+  switched.button.click();
+  const pending = switched.menu._chooseCommand(switched.menu._commands[2]);
+  activeSessionId = "session-2";
+  resolveConfirm(true);
+  await pending;
+  assert.deepEqual(switched.confirms, [{ message: "确认回退？", options: { title: "回退一轮" } }]);
+  assert.equal(switched.calls.filter(call => call.type === "command.run").length, 0);
+});
+
+test("plus menu closes while confirming without clearing the draft after confirmation", async () => {
+  let resolveConfirm;
+  const { document, input, element, button, menu, calls } = domSetup({
+    confirm: () => new Promise((resolve) => { resolveConfirm = resolve; }),
+  });
+  await menu.load();
+  button.focus();
+  button.click();
+  const enter = keyEvent("keydown", "Enter");
+  document.activeElement.dispatchEvent(enter);
+  assert.equal(element.hidden, true);
+  assert.equal(calls.filter(call => call.type === "command.run").length, 0);
+  resolveConfirm(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(input.value, "草稿");
+  assert.equal(calls.at(-1).args.command, "compact");
+});
+
+test("cancelling confirmation restores focus to the plus button or composer input", async () => {
+  const { document, input, button, menu, calls } = domSetup({ confirm: async () => false });
+  await menu.load();
+
+  button.focus();
+  button.click();
+  document.activeElement.dispatchEvent(keyEvent("keydown", "Enter"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(document.activeElement, button);
+  assert.equal(input.value, "草稿");
+
+  input.value = "/com";
+  menu.handleInput();
+  const compactItem = menu._visibleItems[0];
+  compactItem.focus();
+  compactItem.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(document.activeElement, input);
+  assert.equal(input.value, "/com");
+
+  document.activeElement = null;
+  await menu.submit("/compact");
+  assert.equal(document.activeElement, input);
+  assert.equal(calls.filter(call => call.type === "command.run").length, 0);
 });

@@ -12,6 +12,7 @@ export function createConfirmDialog({
   let settle = null;
 
   dialog.addEventListener("close", () => {
+    if (dialog.open) return;
     const resolve = settle;
     settle = null;
     resolve?.(dialog.returnValue === "confirm");
